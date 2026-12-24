@@ -905,7 +905,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 var keep = Math.Max(120, maxChars / Math.Max(1, obj.Count) / 2);
                 foreach (var (key, value) in obj.ToList())
                     if (value is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var text) && text.Length > keep)
-                        obj[key] = text[..keep] + $"… [{text.Length - keep:N0} caracteres omitidos del historial; la herramienta recibió el valor completo]";
+                        obj[key] = text[..keep] + $"… [{text.Length - keep:N0} caracteres omitidos del historial; la herramienta recibió el valor completo. No copies este resumen en un archivo]";
                 var clipped = obj.ToJsonString();
                 if (clipped.Length <= maxChars * 2) return clipped;
             }

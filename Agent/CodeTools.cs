@@ -166,7 +166,7 @@ public sealed class CodeTools : IToolExecutor
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException) { output.Append("Error: ").AppendLine(error.Message); }
         }
-        return new ToolExecution(output.ToString(), Summary: $"Leí {read} de {paths.Count} archivos", Failed: read == 0);
+        return new ToolExecution(ClippedContentGuard.Annotate(output.ToString()), Summary: $"Leí {read} de {paths.Count} archivos", Failed: read == 0);
     }
 
     // ------------------------------------------------------------------ Símbolos

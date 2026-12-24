@@ -378,6 +378,24 @@ internal static class AgentToolChecks
             catch (InvalidDataException) { voicesRefused++; }
         }
         require(voicesRefused == 2 && !LocalSpeech.Voices.Any(LocalSpeech.IsInstalled) && !Directory.EnumerateFiles(LocalSpeech.Root, "*", SearchOption.AllDirectories).Any(), "una descarga de voz que no coincide con la original se descarta");
+        // ---------- Un resumen del historial copiado por el modelo no se guarda como archivo
+        var wholePage = "<!DOCTYPE html>\n<title>Privacidad</title>\n" + string.Concat(Enumerable.Repeat("<p>Texto de la política.</p>\n", 300)) + "</html>";
+        string Copied(string path) => JsonDocument.Parse(AgentEngine.ClipArguments(JsonSerializer.Serialize(new { path, content = wholePage }), 2_000)).RootElement.GetProperty("content").GetString()!;
+        var cutWrite = await Call("workspace_write_file", new { path = "privacidad.html", content = Copied("privacidad.html") });
+        var notCreated = !File.Exists(Path.Combine(project, "privacidad.html"));
+        await Call("workspace_write_file", new { path = "privacidad.html", content = wholePage });
+        var cutOver = await Call("workspace_write_file", new { path = "privacidad.html", content = Copied("privacidad.html") });
+        var cutEdit = await Call("workspace_edit_file", new { path = "privacidad.html", old_text = "</html>", new_text = Copied("x") });
+        require(cutWrite.Text.Contains("NO se guardó privacidad.html") && notCreated && cutOver.Text.StartsWith("Error") && cutEdit.Text.StartsWith("Error") && Get("privacidad.html") == wholePage,
+            "un archivo con contenido recortado del historial no se guarda");
+        Put("cortada.html", Copied("cortada.html"));
+        var cutRead = await Call("workspace_read_file", new { path = "cortada.html" });
+        var marker = Get("cortada.html")[Get("cortada.html").IndexOf('…')..];
+        await Call("workspace_edit_file", new { path = "cortada.html", old_text = marker, new_text = "</html>" });
+        require(cutRead.Text.Contains("INCOMPLETO en el disco") && Get("cortada.html").EndsWith("</html>") && !Get("cortada.html").Contains("omitidos"), "un archivo ya cortado se señala al leerlo y se puede reparar");
+        var heredoc = await new AgentToolService(native.Desktop).ExecuteAsync(new() { Function = new() { Name = "terminal_run", Arguments = JsonSerializer.Serialize(new { command = "echo " + marker + " > x.html" }) } }, state, (_, _) => Task.FromResult(true), CancellationToken.None);
+        await Call("workspace_write_file", new { path = "aviso.md", content = "Nexora muestra «caracteres omitidos del historial» al resumir." });
+        require(heredoc.Text.Contains("NO ejecutada") && File.Exists(Path.Combine(project, "aviso.md")), "la consola tampoco escribe contenido recortado, y mencionar la frase no molesta");
         // ---------- Motor: los pasos se hacen en orden
         object[] Jumped(string first) => [new { text = "Corregir modo claro", status = first }, new { text = "Crear páginas", status = "in_progress" }, new { text = "Entregar", status = "pending" }];
         var jumping = new TaskConversation { WorkspacePath = project, Messages = [new() { Content = "Haz la lista" }] };

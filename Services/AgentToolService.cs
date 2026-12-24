@@ -122,6 +122,7 @@ public sealed class AgentToolService(DesktopAutomationService desktop)
         CancellationToken cancellationToken)
     {
         // Las extensiones (MCP, terminal…) interpretan sus propios argumentos: se despachan antes de exigir JSON aquí.
+        if (!call.Function.Name.StartsWith("workspace_", StringComparison.Ordinal) && ClippedContentGuard.CheckArguments(call.Function.Arguments) is { } clippedCall) return clippedCall;
         foreach (var extension in Extensions)
             if (extension.Handles(call.Function.Name))
                 return await extension.ExecuteAsync(call, state, confirm, cancellationToken);
@@ -160,7 +161,7 @@ public sealed class AgentToolService(DesktopAutomationService desktop)
                     return await ReadLinesAsync(target, root, cancellationToken);
                 if (info.Length > MaxReadBytes) return $"Error: archivo de {info.Length} bytes. Usa start_line y line_count para leerlo por partes (máximo {MaxReadBytes:N0} bytes por lectura completa).";
                 var content = await File.ReadAllTextAsync(target, cancellationToken);
-                return new ToolExecution(ToolExecution.DescribeOutput(call.Function.Name, content),
+                return new ToolExecution(ToolExecution.DescribeOutput(call.Function.Name, ClippedContentGuard.Annotate(content)),
                     Summary: ActivityNarration.ReadSummary(AgentActivity.TargetOf(call), content));
             }
             case "workspace_search":
@@ -222,6 +223,7 @@ public sealed class AgentToolService(DesktopAutomationService desktop)
                     if (previous.Contains("\r\n", StringComparison.Ordinal)) content = ToWindowsLines(content);
                     if (existed && content != previous && OverwriteGuard.Check(target, Path.GetRelativePath(state.WorkspacePath, target), previous, content) is { } overwriteError) return overwriteError;
                 }
+                if (ClippedContentGuard.Check(Path.GetRelativePath(state.WorkspacePath, target), previous, content) is { } clippedError) return clippedError;
                 if (existed && content == previous) return "Sin cambios: el archivo ya tiene ese contenido.";
                 if (content.Contains('\0')) return "Error: el contenido contiene bytes nulos y parece binario.";
                 var maxContentBytes = isEdit ? MaxEditBytes : MaxWriteBytes;
@@ -358,7 +360,7 @@ public sealed class AgentToolService(DesktopAutomationService desktop)
             }
             output.AppendLine($"{index}: {text}");
         }
-        return output.Length == 0 ? "No hay líneas en ese rango." : output.ToString();
+        return output.Length == 0 ? "No hay líneas en ese rango." : ClippedContentGuard.Annotate(output.ToString());
     }
 
     /// <summary>Omite las carpetas sin permiso, pero no las ocultas ni las de sistema.</summary>
