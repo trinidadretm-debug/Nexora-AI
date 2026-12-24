@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "NexoraAI (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "NexoraAI (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}

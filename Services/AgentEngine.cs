@@ -1,0 +1,797 @@
+﻿using System.Diagnostics;
+using System.Net;
+using System.Text.RegularExpressions;
+
+namespace NexoraAI.Services;
+
+internal sealed record RunUpdate(string Phase, string Text, ConversationMessage? Message = null,
+    string? ToolName = null, string? ToolCallId = null, string? Arguments = null);
+
+internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolService tools, RunJournal journal)
+{
+    public async Task ExecuteAsync(
+        AgentRun run, TaskConversation task, AppState settings, bool resume,
+        Func<string, string, Task<bool>> confirm, Func<Task> saveMessages,
+        Action<RunUpdate> update, CancellationToken cancellationToken,
+        Func<IReadOnlyList<ConversationMessage>>? takeSteering = null)
+    {
+        if (run.Profile != RunProfile.From(settings))
+            throw new InvalidOperationException("La carpeta, el proveedor, el modelo o los permisos cambiaron. Restaura la configuración anterior para reanudar esta ejecución.");
+
+        // Un subagente corre dentro de la ejecución principal, que ya tiene reservado el motor.
+        using var lease = settings.SubagentDepth > 0 ? null : journal.Acquire();
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(settings.SubagentDepth > 0 ? TimeSpan.FromMinutes(30)
+            : settings.PermissionMode == "full" ? TimeSpan.FromHours(8) : TimeSpan.FromMinutes(90));
+        var token = budget.Token;
+        var rounds = settings.PermissionMode switch
+        {
+            "full" => settings.Reasoning == "deep" ? 400 : 200,
+            "autonomous" => 100,
+            _ => 40
+        };
+        // Los subagentes resuelven una tarea acotada: margen suficiente para investigar, sin bucles largos.
+        if (settings.SubagentDepth > 0) rounds = settings.PermissionMode == "safe" ? 25 : Math.Min(rounds, 60);
+        var nudges = 0;
+        var emptyNudges = 0;
+        var malformedToolNudges = 0;
+        var repetition = new RepeatedAction();
+        var failures = new FailureStreak();
+        var steering = new List<ConversationMessage>();
+        // Idioma del usuario: el de su petición (o, si es muy corta como "continuar", el de su primer mensaje del hilo).
+        var language = LanguageHint.Detect(run.Objective.Length >= 25 ? run.Objective
+            : task.Messages.FirstOrDefault(m => m.Role == "user" && !m.IsInternal)?.Content ?? run.Objective);
+        var pending = run.PendingTool;
+        var trackProjectPlan = false;
+        var hasUnverifiedChange = false;
+        var checkPassedSinceChange = false;
+        var localContextLimit = (int?)null;
+        var localContextQueries = 0;
+        // Solo lo que pudo cambiar archivos (o una comprobación a medias) deja pendiente una verificación; una navegación
+        // o un servidor interrumpidos no.
+        if (resume && pending is not null && (IsProjectMutationTool(pending) || pending is "workspace_run_check"))
+        {
+            run.NeedsVerification = true;
+            run.VerificationPassed = null;
+        }
+        hasUnverifiedChange = resume && run.NeedsVerification;
+
+        run.Status = "running";
+        run.PendingTool = null;
+        journal.Record(run, resume ? "resume" : "start", resume ? "Ejecución reanudada" : "Ejecución iniciada", pending);
+        var definitions = tools.GetToolDefinitions(settings);
+        var instructions = settings.FileSystemEnabled ? ProjectInstructions.Load(settings.WorkspacePath) : string.Empty;
+        try
+        {
+            if (resume)
+            {
+                await SaveAsync(new ConversationMessage
+                {
+                    Role = "user",
+                    Content = pending is null
+                        ? "Retoma el objetivo de esta ejecución desde el historial. Comprueba el estado actual antes de modificarlo."
+                        : $"La ejecución anterior se interrumpió durante {pending}. Su efecto es incierto. Inspecciona el estado actual antes de decidir qué hacer; evita repetir la acción a ciegas."
+                }, display: false);
+            }
+
+            var enabled = definitions.Select(definition => definition.GetProperty("function").GetProperty("name").GetString()!)
+                .ToHashSet(StringComparer.Ordinal);
+            // Solo la petición de ESTA ejecución decide si se obliga a escribir o a planificar. Antes se miraba todo el
+            // historial del hilo, y un "crea…" antiguo dejaba al modelo con únicamente workspace_write_file en cualquier
+            // petición posterior (p. ej. "levanta el servidor"), que acababa en "el modelo no llamó a la herramienta".
+            var requireWorkspaceWrite = enabled.Contains("workspace_write_file")
+                && IsFileCreationRequest(run.Objective, []);
+            var requireProjectPlan = enabled.Contains("plan_add") && IsNewProjectRequest(run.Objective, []);
+            trackProjectPlan = requireProjectPlan;
+            var projectPlanCreated = !requireProjectPlan || task.Messages.Any(message => message.Role == "tool"
+                && message.ToolName == "plan_add" && !message.IsInternal
+                && (message.Content.Contains("[ ]", StringComparison.Ordinal)
+                    || message.Content.Contains("[x]", StringComparison.Ordinal)));
+            var workspaceWriteAttempted = false;
+            var projectPhaseChanged = false;
+            var projectPhaseVerified = false;
+            // Evidencia de una fase que no cambió archivos (p. ej. importar la base de datos con terminal_run).
+            var projectPhaseEvidence = false;
+            // Acciones aplazadas por ir detrás de otra con efectos: el modelo no puede darlas por hechas.
+            var deferredCalls = new Dictionary<string, string>(StringComparer.Ordinal);
+            var deferredNudges = 0;
+            var fileWriteNudges = 0;
+            for (var round = 0; round < rounds; round++)
+            {
+                token.ThrowIfCancellationRequested();
+                // Mensajes que el usuario entregó durante la ejecución: se insertan entre rondas, tras los resultados de herramientas.
+                await DeliverSteeringAsync();
+                var requiredTool = requireProjectPlan && !projectPlanCreated ? "plan_add"
+                    : requireWorkspaceWrite && !workspaceWriteAttempted ? "workspace_write_file" : null;
+                var turn = await CompleteAsync(requiredTool is not null, requiredTool);
+                token.ThrowIfCancellationRequested();
+                if (turn.ToolCalls.Count > 20)
+                    throw new InvalidDataException("El modelo solicitó demasiadas herramientas en una ronda. Reanuda y pide acciones más pequeñas.");
+                run.Rounds++;
+                // Argumentos vacíos (herramientas sin parámetros) o JSON codificado dos veces no son llamadas truncadas.
+                foreach (var call in turn.ToolCalls) call.Function.Arguments = ToolArguments.Normalize(call.Function.Arguments);
+                var malformedCall = turn.ToolCalls.FirstOrDefault(call => !HasValidToolArguments(call.Function.Arguments));
+                if (malformedCall is not null)
+                {
+                    var detail = $"{malformedCall.Function.Name}: argumentos JSON incompletos ({malformedCall.Function.Arguments.Length} caracteres).";
+                    journal.Record(run, "tool_invalid", "El modelo generó argumentos de herramienta incompletos", detail);
+                    if (malformedToolNudges++ < 2 && round + 1 < rounds)
+                    {
+                        await SaveAsync(new ConversationMessage
+                        {
+                            Role = "assistant",
+                            Content = "El proveedor devolvió una llamada de herramienta incompleta. No ejecuté ni guardé ese archivo; voy a pedir el contenido en una llamada más pequeña."
+                        });
+                        await SaveAsync(new ConversationMessage
+                        {
+                            Role = "user",
+                            Content = $"La llamada {malformedCall.Function.Name} llegó con argumentos JSON incompletos y no se ejecutó. Reintenta con JSON completo y válido. Si era un archivo grande, divide el trabajo en archivos más pequeños y solicita una sola escritura por llamada; conserva la ruta y el objetivo originales. No afirmes que se guardó hasta recibir confirmación de la herramienta."
+                        }, display: false);
+                        continue;
+                    }
+                    await SaveAsync(new ConversationMessage
+                    {
+                        Role = "assistant",
+                        Content = "No pude guardar ese archivo: el proveedor truncó varias veces los argumentos JSON. No se aplicó la última escritura; reanuda la tarea para volver a intentarla en partes más pequeñas."
+                    });
+                    End("failed");
+                    return;
+                }
+                var reply = new ConversationMessage
+                {
+                    Role = "assistant", Content = turn.Content,
+                    ToolCalls = turn.ToolCalls.Count > 0 ? turn.ToolCalls.ToList() : null
+                };
+                // La escritura "obligatoria" solo se reclama si el modelo pegó código en vez de guardarlo: una petición
+                // como "crea la base de datos" también activa la detección y no implica escribir un archivo.
+                var missingRequiredAction = requiredTool is not null && reply.ToolCalls is null
+                    && (requiredTool != "workspace_write_file" || reply.Content.Contains("```", StringComparison.Ordinal));
+                if (requiredTool == "workspace_write_file" && reply.ToolCalls is null && !missingRequiredAction) workspaceWriteAttempted = true;
+                await SaveAsync(reply, display: !missingRequiredAction);
+                if (missingRequiredAction)
+                {
+                    if (fileWriteNudges++ < 2 && round + 1 < rounds)
+                    {
+                        await SaveAsync(new ConversationMessage
+                        {
+                            Role = "user",
+                            Content = requiredTool == "plan_add"
+                                ? "Antes de crear este proyecto, registra sus fases concretas con plan_add. Divide el objetivo en etapas verificables y no marques ninguna como completada todavía."
+                                : "Tu respuesta anterior solo mostró código; no creó ningún archivo. Usa workspace_write_file con la ruta relativa y el contenido completo para guardarlo en la carpeta del proyecto. No respondas con otro bloque de código."
+                        }, display: false);
+                        continue;
+                    }
+                    await SaveAsync(new ConversationMessage
+                    {
+                        Role = "assistant",
+                        Content = requiredTool == "plan_add"
+                            ? "No pude iniciar el proyecto por fases porque el modelo no registró el plan."
+                            : "No pude guardar los archivos porque el modelo no llamó a la herramienta de escritura. El código mostrado no se aplicó al proyecto."
+                    });
+                    End("failed");
+                    return;
+                }
+                if (reply.ToolCalls is null && string.IsNullOrWhiteSpace(reply.Content) && emptyNudges++ < 1 && round + 1 < rounds)
+                {
+                    // El modelo solo razonó (<think>) sin responder ni actuar: se le pide que continúe una vez.
+                    await SaveAsync(new ConversationMessage
+                    {
+                        Role = "user", Content = "Tu turno anterior no tuvo respuesta visible ni acción. Continúa: usa la herramienta necesaria o responde al usuario."
+                    }, display: false);
+                    continue;
+                }
+                if (reply.ToolCalls is null)
+                {
+                    // El usuario entregó instrucciones nuevas mientras el modelo respondía: se atienden antes de terminar.
+                    if (takeSteering?.Invoke() is { Count: > 0 } late && round + 1 < rounds)
+                    {
+                        steering.AddRange(late);
+                        continue;
+                    }
+                    if (deferredCalls.Count > 0 && deferredNudges++ < 2 && round + 1 < rounds)
+                    {
+                        var list = string.Join("; ", deferredCalls.Values.Take(6));
+                        deferredCalls.Clear();
+                        await SaveAsync(new ConversationMessage
+                        {
+                            Role = "user", Content = $"Quedaron acciones aplazadas que NO se ejecutaron: {list}. Solicítalas ahora, de una en una, o explica por qué ya no hacen falta. No digas que están hechas."
+                        }, display: false);
+                        continue;
+                    }
+                    if (run.NeedsVerification && run.VerificationPassed != true && nudges++ < 2 && round + 1 < rounds)
+                    {
+                        await SaveAsync(new ConversationMessage
+                        {
+                            Role = "user", Content = "Aún falta una comprobación satisfactoria después del último cambio. Usa la prueba pertinente y corrige los fallos que observes. Si se rechazó la ejecución o no hay una prueba compatible, explica qué quedó pendiente."
+                        }, display: false);
+                        continue;
+                    }
+                    End(run.NeedsVerification ? run.VerificationPassed == true ? "verified" : "unverified" : "answered");
+                    return;
+                }
+
+                string? warning = null;
+                bool pauseForRepetition = false;
+                var viewed = new List<string>();
+                // Varias lecturas pueden ir juntas; de las acciones con efectos solo se ejecuta la primera de la ronda, para
+                // que el modelo vea su resultado antes de decidir la siguiente.
+                var firstEffect = reply.ToolCalls.FirstOrDefault(call => !IsReadOnlyTool(call.Function.Name))?.Id;
+                foreach (var call in reply.ToolCalls)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var name = call.Function.Name;
+                    if (name is "workspace_write_file" or "workspace_edit_file" or "workspace_multi_edit" or "fs_manage") workspaceWriteAttempted = true;
+                    run.PendingTool = name;
+                    var target = AgentActivity.TargetOf(call);
+                    var heading = AgentActivity.Heading(AgentActivity.LabelOf(new ConversationMessage { ToolName = name }), target);
+                    journal.Record(run, "tool_start", heading);
+                    var narration = ActivityNarration.Starting(name, target);
+                    update(new RunUpdate("tool", narration, ToolName: name, ToolCallId: call.Id, Arguments: call.Function.Arguments));
+                    var watch = Stopwatch.StartNew();
+                    ToolExecution result;
+                    try
+                    {
+                        var deferred = firstEffect is not null && call.Id != firstEffect && !IsReadOnlyTool(name);
+                        if (deferred) deferredCalls[CallKey(call)] = heading;
+                        else
+                        {
+                            // Se considera retomada si coincide la llamada exacta o la misma herramienta sobre el mismo destino.
+                            foreach (var key in deferredCalls.Where(entry => entry.Key == CallKey(call) || entry.Value == heading).Select(entry => entry.Key).ToList())
+                                deferredCalls.Remove(key);
+                        }
+                        result = deferred
+                            ? new ToolExecution("Acción aplazada (NO ejecutada): en esta ronda ya se ejecutó otra acción con efectos. Revisa su resultado y vuelve a solicitar esta herramienta en una llamada aparte.")
+                            : trackProjectPlan && IsCompletingPlanPhase(call) && (projectPhaseChanged ? !projectPhaseVerified : !projectPhaseEvidence)
+                            ? new ToolExecution(projectPhaseChanged
+                                ? "Error: no se puede completar la fase todavía: sus cambios no tienen una comprobación satisfactoria. Verifícalos con workspace_run_check, una prueba o compilación en terminal_run, server_start o el navegador Playwright; después vuelve a llamar plan_complete."
+                                : "Error: no se puede completar la fase todavía: no hay ningún cambio ni comprobación en esta fase. Implementa sus entregables y verifícalos; después vuelve a llamar plan_complete.",
+                                Failed: true)
+                            : enabled.Contains(name)
+                            ? await tools.ExecuteAsync(call, settings, async (title, details) =>
+                            {
+                                // Acceso total sin confirmaciones: se autoriza solo, salvo lo que Guardrails marca como
+                                // peligroso y las acciones que escriben o pulsan en otras aplicaciones del escritorio.
+                                if (AutoApproves(settings, title))
+                                {
+                                    journal.Record(run, "auto_approve", "Autorizado automáticamente (Acceso total)", heading);
+                                    return true;
+                                }
+                                update(new RunUpdate("approval", "Esperando tu autorización · " + heading));
+                                var approved = await confirm(title, details);
+                                if (approved) update(new RunUpdate("resume", narration, ToolName: name, ToolCallId: call.Id));
+                                return approved;
+                            }, token)
+                            : new ToolExecution(UnknownTool(name, enabled));
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                    catch (Exception error)
+                    {
+                        result = new ToolExecution($"Error en {name}: {error.Message}");
+                    }
+                    if (name == "plan_add" && !result.Text.StartsWith("Error", StringComparison.OrdinalIgnoreCase))
+                        projectPlanCreated = true;
+
+                    if (result.Changed)
+                    {
+                        run.NeedsVerification = true;
+                        run.VerificationPassed = null;
+                        hasUnverifiedChange = true;
+                        checkPassedSinceChange = false;
+                        if (trackProjectPlan)
+                        {
+                            projectPhaseChanged = true;
+                            projectPhaseVerified = false;
+                        }
+                    }
+                    if (result.Check is { } check)
+                    {
+                        if (ProjectChecks.NeedsApproval(check.Command))
+                        {
+                            if (run.LastCheck is null || run.LastCheck == check.Command || !check.Passed || !run.NeedsVerification)
+                                run.LastCheck = check.Command;
+                        }
+                    }
+                    if (IsVerificationAttempt(name, result))
+                    {
+                        checkPassedSinceChange = hasUnverifiedChange && IsSuccessfulVerification(name, result);
+                        if (hasUnverifiedChange) run.VerificationPassed = checkPassedSinceChange;
+                    }
+                    if (trackProjectPlan && IsVerificationAttempt(name, result) && projectPhaseChanged)
+                        projectPhaseVerified = checkPassedSinceChange;
+                    // Una fase sin cambios de archivos se acredita con cualquier acción real que terminó bien (un comando
+                    // de terminal correcto, un servidor que responde, una comprobación o una prueba en el navegador).
+                    if (trackProjectPlan && !result.Failed && (IsSuccessfulVerification(name, result)
+                        || name == "terminal_run" && result.Summary == "Salida 0"))
+                        projectPhaseEvidence = true;
+                    if (trackProjectPlan && name == "plan_complete" && IsCompletingPlanPhase(call)
+                        && result.Text.Contains("[x]", StringComparison.Ordinal))
+                    {
+                        projectPhaseChanged = false;
+                        projectPhaseVerified = false;
+                        projectPhaseEvidence = false;
+                    }
+
+                    var output = ToolExecution.DescribeOutput(name, result.Text);
+                    var (notice, pause) = repetition.Observe(call, output, result.Changed, round);
+                    // Un resultado con resumen es un éxito aunque el contenido leído empiece por "Error".
+                    var failed = result.Failed || result.Summary is null && FailureStreak.IsFailure(output);
+                    var (failureNotice, failurePause) = failures.Observe(name, output, failed);
+                    if (failureNotice is not null)
+                    {
+                        notice = notice is null ? failureNotice : notice + " " + failureNotice;
+                        pause |= failurePause;
+                    }
+                    // Finish the batch so every requested tool has a response in the provider history.
+                    pauseForRepetition |= pause;
+                    if (notice is not null)
+                    {
+                        warning = heading + ". " + notice;
+                        journal.Record(run, "repetition", heading, notice);
+                    }
+                    run.PendingTool = null;
+                    try
+                    {
+                        journal.Record(run, "tool_result", name,
+                            result.Check is not null || result.Changed ? output : Limit(output, 2_000),
+                            result.Check, watch.ElapsedMilliseconds);
+                    }
+                    catch { run.PendingTool = name; throw; }
+                    var activity = new ConversationMessage
+                    {
+                        Role = "tool", ToolCallId = call.Id, ToolName = name, Content = output,
+                        ToolTarget = target, ToolNotice = notice, ToolSummary = result.Summary,
+                        ToolExitCode = result.Check?.ExitCode, ToolChanged = result.Changed,
+                        ToolChangedPath = result.ChangedPath, ToolChangedHash = result.ChangedHash
+                    };
+                    activity.ToolSummary = ActivityNarration.Completed(activity, target);
+                    await SaveAsync(activity);
+                    if (result.Images is { Count: > 0 } images) viewed.AddRange(images);
+                }
+                // La API solo admite imágenes en mensajes de usuario: van después de todos los resultados de la ronda.
+                if (viewed.Count > 0)
+                    await SaveAsync(new ConversationMessage
+                    {
+                        Role = "user", Images = viewed,
+                        Content = "Imágenes solicitadas con view_image: " + string.Join(", ", viewed.Select(Path.GetFileName))
+                    }, display: false);
+                if (pauseForRepetition) { End("repeated"); return; }
+                if (warning is not null)
+                    await SaveAsync(new ConversationMessage { Role = "user", Content = warning }, display: false);
+            }
+            End("paused");
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            End(cancellationToken.IsCancellationRequested ? "stopped" : "paused");
+        }
+        catch
+        {
+            End("failed");
+            throw;
+        }
+
+        async Task DeliverSteeringAsync()
+        {
+            if (takeSteering?.Invoke() is { Count: > 0 } fresh) steering.AddRange(fresh);
+            if (steering.Count == 0) return;
+            foreach (var message in steering)
+            {
+                message.Role = "user";
+                message.IsSteer = true;
+                message.IsInternal = false;
+                lock (task.Messages) task.Messages.Add(message);
+                journal.Record(run, "steer", "Mensaje del usuario entregado durante la ejecución", Limit(message.Content, 500));
+            }
+            steering.Clear();
+            task.UpdatedAt = DateTimeOffset.Now;
+            nudges = 0;
+            await saveMessages();
+        }
+
+        async Task SaveAsync(ConversationMessage message, bool display = true)
+        {
+            message.IsInternal = !display;
+            lock (task.Messages) task.Messages.Add(message);
+            task.UpdatedAt = DateTimeOffset.Now;
+            if (display) update(new RunUpdate("message", message.Content, message));
+            await saveMessages();
+        }
+
+        async Task<ChatTurnResult> CompleteAsync(bool requireToolCall, string? requiredTool)
+        {
+            var provider = ModelProviders.Current(settings);
+            var budgetRetries = 0;
+            int? adaptiveLocalBudget = null;
+            for (var attempt = 0; ; attempt++)
+            {
+                var started = false;
+                var taskContext = $"Objetivo de esta ejecución, proporcionado por el usuario:\n{run.Objective}\n"
+                    + "Si eliges una herramienta y el propósito del paso no es evidente, acompaña la llamada con una frase breve que conecte la acción con el objetivo. Describe solo el trabajo observable.\n"
+                    + "Trabaja en ciclos pequeños: después de cada cambio en archivos o comando que pueda modificar el proyecto, inspecciona el resultado y ejecuta workspace_run_check antes de hacer otro cambio. Si falla, corrige el problema y vuelve a comprobar; no avances basándote en una comprobación fallida.\n"
+                    + (requireToolCall
+                        ? requiredTool == "plan_add"
+                            ? "El usuario pidió crear un proyecto. Antes de escribir archivos, divide este objetivo en fases concretas y verificables (por ejemplo estructura, configuración, implementación, comprobación) y regístralas con plan_add. Usa entre 4 y 8 fases adaptadas al objetivo; no uses una lista genérica si no aplica. No marques ninguna completa al crear el plan.\n"
+                            : "El usuario pidió un cambio en archivos del proyecto. La carpeta de trabajo seleccionada es la raíz: guarda allí con nombres relativos, salvo que el usuario haya indicado una subcarpeta; no inventes carpetas. Debes usar workspace_write_file o workspace_edit_file para guardar el código directamente; no respondas mostrando el código en el chat.\n"
+                        : string.Empty)
+                    + (trackProjectPlan
+                        ? "Este proyecto tiene un plan persistente por fases. Consulta plan_list si necesitas recuperar el estado. Completa una fase con plan_complete únicamente cuando los entregables de esa fase estén escritos en el proyecto y la comprobación pertinente haya pasado; si no hay prueba automatizable, inspecciona los archivos y explica esa limitación. Mantén incompletas las fases pendientes o bloqueadas.\n"
+                        : string.Empty)
+                    + (run.NeedsVerification && run.VerificationPassed != true
+                        ? "El estado del motor indica que falta una comprobación satisfactoria tras el último cambio. Si hay una prueba previa fallida, repite esa misma comprobación."
+                        : "Para corregir un proyecto, reproduce el fallo, cambia lo mínimo y vuelve a comprobarlo.")
+                    + "\n" + LanguageHint.Instruction(language);
+                settings.ReplyLanguage = language;
+                // LM Studio reports the actual loaded context window. Use it to compact and trim local histories too.
+                var budget = !provider.IsLocal && settings.TokenBudgetByProvider.TryGetValue(provider.Id, out var b) ? b : (int?)null;
+                if (provider.Id == "lmstudio")
+                {
+                    // Re-query while unknown: with JIT loading the model only reports its context after the first request.
+                    if (localContextLimit is null && localContextQueries < 5)
+                    {
+                        localContextQueries++;
+                        localContextLimit = await ContextBudget.ReadLocalContextLimitAsync(provider, settings.Model, cancellationToken: token);
+                    }
+                    // Some older LM Studio releases omit api/v0/models metadata; stay within a safe baseline.
+                    budget = adaptiveLocalBudget ?? localContextLimit ?? 8_192;
+                }
+                taskContext += ProjectInstructions.Section(instructions, budget);
+                if (settings.AutoCompact)
+                {
+                    try
+                    {
+                        var compacted = await ContextCompactor.CompactIfNeededAsync(chat, task, settings, budget, token,
+                            () => update(new RunUpdate("compact-start", "Compactando el contexto: resumiendo el trabajo anterior…")));
+                        if (compacted is not null)
+                        {
+                            journal.Record(run, "compact", $"Contexto compactado: {compacted.Messages} mensajes resumidos", compacted.Summary);
+                            update(new RunUpdate("compact", $"Contexto compactado · {compacted.Messages} mensajes resumidos", Arguments: compacted.Summary));
+                            await saveMessages();
+                        }
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                    catch (Exception error)
+                    {
+                        // Si el resumen falla, se sigue con el recorte normal del historial.
+                        journal.Record(run, "compact_failed", "No se pudo compactar el contexto", error.Message);
+                        // Un rechazo por TPM en la petición de resumen también revela el límite del proveedor en la nube.
+                        if (!provider.IsLocal && error is HttpRequestException
+                            && ContextBudget.TryParseLimit(error.Message, out var compactLimit, out var compactRequested, out _, out _))
+                        {
+                            var learned = (int)(compactLimit * 0.75);
+                            if (budget is { } existing && existing <= learned) learned = existing * 2 / 3;
+                            settings.TokenBudgetByProvider[provider.Id] = learned;
+                            budget = learned;
+                            update(new RunUpdate("budget", $"{provider.Name} limita tu plan a {compactLimit:N0} tokens/min (la petición tenía {compactRequested:N0}). Contexto recortado a ~{learned:N0} tokens.",
+                                Arguments: $"{provider.Id}:{learned}"));
+                        }
+                    }
+                }
+                var (history, tools) = budget is { } limit
+                    ? ContextBudget.Fit(task, definitions, limit, taskContext)
+                    : (RecentHistory(task), definitions);
+                // Local servers: Fit already reserves room for the reply. Capping max_tokens would cut off the
+                // reasoning of distilled models and truncate large workspace_write_file arguments.
+                settings.MaxOutputTokens = budget is { } max && !provider.IsLocal ? ContextBudget.MaxOutputFor(max) : null;
+                try
+                {
+                    update(new RunUpdate("waiting", $"Esperando a {provider.Name} · {settings.Model}"));
+                    return await chat.CompleteTurnAsync(settings, history, tools, token, delta =>
+                    {
+                        started = true;
+                        update(new RunUpdate("delta", delta));
+                    }, onReasoning: reasoning =>
+                    {
+                        update(new RunUpdate("reasoning", reasoning));
+                    }, taskContext: taskContext, requireToolCall: requireToolCall,
+                        // No se recorta la lista a workspace_write_file: el modelo debe poder usar server_start, terminal_run,
+                        // etc. Sin su esquema llamaba a esas herramientas "de memoria" con argumentos vacíos.
+                        onlyWorkspaceWriteTool: false,
+                        onlyToolName: requiredTool is "workspace_write_file" ? null : requiredTool);
+                }
+                catch (HttpRequestException error) when (!started && !provider.IsLocal && budgetRetries < 3
+                    && ContextBudget.TryParseLimit(error.Message, out var tpm, out var requested, out var used, out var wait))
+                {
+                    budgetRetries++;
+                    if (requested > tpm || error.StatusCode == HttpStatusCode.RequestEntityTooLarge)
+                    {
+                        // La petición no cabe nunca en el límite: reducir el contexto y reintentar al momento.
+                        var next = (int)(tpm * 0.75);
+                        if (budget is { } current && current <= next) next = current * 2 / 3;
+                        settings.TokenBudgetByProvider[provider.Id] = next;
+                        journal.Record(run, "budget", $"{provider.Name}: límite {tpm} tokens/min, petición {requested}. Presupuesto {next}.");
+                        update(new RunUpdate("budget", $"{provider.Name} limita tu plan a {tpm:N0} tokens/min (la petición tenía {requested:N0}). Contexto recortado a ~{next:N0} tokens; reintentando…",
+                            Arguments: $"{provider.Id}:{next}"));
+                    }
+                    else
+                    {
+                        // Cabe, pero se agotó la cuota del minuto: esperar lo que indica el proveedor.
+                        var delay = wait is { } w ? TimeSpan.FromSeconds(Math.Min(65, w.TotalSeconds + 1)) : TimeSpan.FromSeconds(20);
+                        update(new RunUpdate("retry", $"Cuota por minuto de {provider.Name} agotada ({used:N0}/{tpm:N0}). Reintento en {delay.TotalSeconds:0} s…"));
+                        await Task.Delay(delay, token);
+                    }
+                }
+                // El modelo no admite imágenes: sin retirarlas, todas las peticiones siguientes del hilo fallarían igual.
+                catch (HttpRequestException error) when (!started && error.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound
+                    or HttpStatusCode.UnsupportedMediaType or HttpStatusCode.UnprocessableEntity && DropViewedImages())
+                {
+                    journal.Record(run, "retry", "El modelo rechazó las imágenes de view_image; se continúa sin ellas.", error.Message);
+                    update(new RunUpdate("retry", $"{settings.Model} no aceptó la imagen; continúo sin ella…"));
+                }
+                // Local servers may be reloading the model or freeing VRAM: allow more attempts and longer waits.
+                // Nube: los picos de demanda (503 "high demand", 529 "overloaded", 429) suelen durar segundos o pocos minutos,
+                // así que se reintenta hasta 5 veces con espera creciente (5, 10, 20, 30, 45 s ≈ 2 minutos en total).
+                catch (HttpRequestException error) when (!started && attempt < (provider.IsLocal ? 4 : 5) && error.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.InternalServerError or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout or (HttpStatusCode)529)
+                {
+                    var delay = provider.IsLocal
+                        ? TimeSpan.FromSeconds((attempt + 1) * 5)
+                        : TimeSpan.FromSeconds(new[] { 5, 10, 20, 30, 45 }[Math.Min(attempt, 4)]);
+                    if (!provider.IsLocal)
+                    {
+                        var busy = error.StatusCode is HttpStatusCode.ServiceUnavailable or (HttpStatusCode)529 || error.Message.Contains("high demand", StringComparison.OrdinalIgnoreCase);
+                        journal.Record(run, "retry", $"El proveedor devolvió HTTP {(int)error.StatusCode!.Value} (intento {attempt + 1}/5).");
+                        update(new RunUpdate("retry", busy
+                            ? $"{settings.Model} está saturado en {provider.Name} (HTTP {(int)error.StatusCode!.Value}). Reintento {attempt + 1}/5 en {delay.TotalSeconds:0} s…"
+                            : $"{provider.Name} devolvió HTTP {(int)error.StatusCode!.Value}. Reintento {attempt + 1}/5 en {delay.TotalSeconds:0} s…"));
+                        await Task.Delay(delay, token);
+                        continue;
+                    }
+                    journal.Record(run, "retry", $"El proveedor devolvió HTTP {(int)error.StatusCode.Value}.");
+                    var retryMessage = $"El proveedor devolvió HTTP {(int)error.StatusCode.Value}.";
+                    if (provider.Id == "lmstudio" && budget is { } context && context > 4_096)
+                    {
+                        adaptiveLocalBudget = Math.Max(4_096, context * 3 / 4);
+                        retryMessage += $" Reduciré el contexto a ~{adaptiveLocalBudget:N0} tokens y reintentaré.";
+                    }
+                    retryMessage += $" Reintento en {delay.TotalSeconds:0} s…";
+                    update(new RunUpdate("retry", retryMessage));
+                    await Task.Delay(delay, token);
+                }
+            }
+        }
+
+        bool DropViewedImages()
+        {
+            lock (task.Messages)
+            {
+                var withImages = task.Messages.Where(m => m is { Role: "user", IsInternal: true, Images.Count: > 0 }).ToList();
+                foreach (var message in withImages)
+                {
+                    message.Images = null;
+                    message.Content += "\n[El modelo no admite imágenes: no se han podido ver. Dilo si afecta al resultado.]";
+                }
+                return withImages.Count > 0;
+            }
+        }
+
+        void End(string status)
+        {
+            run.Status = status;
+            journal.Record(run, "status", run.StatusLabel);
+            update(new RunUpdate("status", run.StatusLabel));
+        }
+    }
+
+    /// <summary>
+    /// En Acceso total con «sin confirmaciones», las autorizaciones rutinarias (comandos, comprobaciones, servidores,
+    /// herramientas MCP, edición de archivos) se conceden solas. Siguen pidiéndose las de Guardrails (comandos
+    /// destructivos) y las de control del escritorio (escribir o pulsar en otras aplicaciones).
+    /// </summary>
+    internal static bool AutoApproves(AppState settings, string title) =>
+        settings.PermissionMode == "full" && settings.FullAutoApprove
+        && !title.StartsWith("guardrail:", StringComparison.Ordinal)
+        && !title.Contains("escritorio", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Herramienta inexistente o desactivada: sugiere la que el modelo probablemente quería.</summary>
+    internal static string UnknownTool(string name, IReadOnlySet<string> enabled)
+    {
+        var lower = name.ToLowerInvariant();
+        string? suggestion = lower switch
+        {
+            _ when lower.Contains("server") || lower.Contains("serve") => "server_start",
+            _ when lower.Contains("command") || lower.Contains("shell") || lower.Contains("exec") || lower.Contains("terminal") || lower.Contains("run") => "terminal_run",
+            _ when lower.Contains("write") || lower.Contains("create") || lower.Contains("save") => "workspace_write_file",
+            _ when lower.Contains("todo") || lower.Contains("task") => "todo_write",
+            _ when lower.Contains("glob") => "fs_glob",
+            _ when lower.Contains("rename") || lower.Contains("move") || lower.Contains("delete") || lower.Contains("mkdir") => "fs_manage",
+            _ when lower.Contains("fetch") || lower.Contains("browse") => "web_fetch",
+            _ when lower.Contains("web") => "web_search",
+            _ when lower.Contains("multi") => "workspace_multi_edit",
+            _ when lower.Contains("edit") || lower.Contains("replace") || lower.Contains("patch") => "workspace_edit_file",
+            _ when lower.Contains("read") || lower.Contains("open") || lower.Contains("cat") => "workspace_read_file",
+            _ when lower.Contains("search") || lower.Contains("grep") || lower.Contains("find") => "fs_regex_search",
+            _ when lower.Contains("list") || lower.Contains("tree") || lower.Contains("dir") => "workspace_list_files",
+            _ => null
+        };
+        var hint = suggestion is not null && enabled.Contains(suggestion) ? $" Probablemente querías {suggestion}." : string.Empty;
+        var available = string.Join(", ", enabled.Where(n => !n.StartsWith("mcp__", StringComparison.Ordinal)).OrderBy(n => n).Take(30));
+        return $"Error: la herramienta «{name}» no existe o no está habilitada.{hint} Herramientas disponibles: {available}.";
+    }
+
+    private static bool IsCompletingPlanPhase(ChatToolCall call)
+    {
+        if (call.Function.Name != "plan_complete") return false;
+        using var arguments = System.Text.Json.JsonDocument.Parse(call.Function.Arguments);
+        return !arguments.RootElement.TryGetProperty("done", out var done) || done.ValueKind != System.Text.Json.JsonValueKind.False;
+    }
+
+    private static bool IsProjectMutationTool(string name) => name is "workspace_write_file" or "workspace_edit_file" or "workspace_multi_edit" or "fs_manage"
+        || name == "terminal_run"
+        || name.StartsWith("mcp__", StringComparison.Ordinal)
+            && (name.Contains("write", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("edit", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("create", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("move", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("delete", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("patch", StringComparison.OrdinalIgnoreCase));
+
+    private static string CallKey(ChatToolCall call) => call.Function.Name + "\n" + call.Function.Arguments;
+
+    /// <summary>
+    /// Solo cuenta como intento de verificación lo que de verdad comprueba: una comprobación permitida, un comando de
+    /// prueba/compilación/lint o una petición HTTP en terminal, un servidor iniciado o el navegador. Un "dir" no verifica nada.
+    /// </summary>
+    private static bool IsVerificationAttempt(string name, ToolExecution result) => result.Check is not null
+        || name is "server_start" or "http_request"
+        || name == "terminal_run" && VerificationCommand().IsMatch(TerminalCommandLine(result.Text))
+        || name.StartsWith("mcp__playwright__", StringComparison.OrdinalIgnoreCase);
+
+    private static string TerminalCommandLine(string text) =>
+        text.Split('\n').FirstOrDefault(line => line.StartsWith("$ ", StringComparison.Ordinal)) ?? string.Empty;
+
+    [GeneratedRegex(@"\b(?:test|tests|build|lint|check|tsc|eslint|jest|vitest|mocha|pytest|unittest|phpunit|php\s+-l|node\s+--check|compileall|cargo|go\s+(?:build|test|vet)|dotnet\s+(?:build|test)|mvn|gradle|curl|wget|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex VerificationCommand();
+
+    private static bool IsSuccessfulVerification(string name, ToolExecution result)
+    {
+        if (result.Failed) return false;
+        if (result.Check is { Passed: true } check)
+            return !check.Command.StartsWith("git ", StringComparison.Ordinal);
+        if (name == "terminal_run") return result.Summary == "Salida 0" && VerificationCommand().IsMatch(TerminalCommandLine(result.Text));
+        if (name == "http_request") return result.Summary?.StartsWith("HTTP 2", StringComparison.Ordinal) == true;
+        if (name == "server_start")
+            return result.Summary?.StartsWith("http", StringComparison.OrdinalIgnoreCase) == true
+                && System.Text.RegularExpressions.Regex.IsMatch(result.Text, @"La página responde HTTP 2\d\d", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+                && !result.Text.Contains("⚠", StringComparison.Ordinal)
+                && !result.Text.Contains("No se pudo pedir la página", StringComparison.OrdinalIgnoreCase);
+        if (name.StartsWith("mcp__playwright__", StringComparison.OrdinalIgnoreCase))
+            return result.Text.Contains("Page URL:", StringComparison.OrdinalIgnoreCase)
+                && !System.Text.RegularExpressions.Regex.IsMatch(result.Text, @"(?:\b[1-9]\d*\s+(?:errors?|failed)\b|console error|uncaught exception|pageerror)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return false;
+    }
+
+    private static bool IsReadOnlyTool(string name) => name is
+        "workspace_list_files" or "workspace_read_file" or "workspace_search" or
+        "fs_regex_search" or "fs_tree" or "plan_list" or "project_detect" or
+        "fs_glob" or "fs_read_many" or "code_outline" or "code_find_symbol" or "git_inspect" or "view_image" or
+        "web_search" or "web_fetch" or "todo_write" or "skill_load" or
+        "computer_list_windows" or "computer_observe_controls" or
+        "server_logs" or "server_list"
+        // Lecturas del navegador Playwright: no cambian la página.
+        || name.StartsWith("mcp__", StringComparison.Ordinal) && Regex.IsMatch(name,
+            "__browser_(?:snapshot|console_messages|network_requests|take_screenshot|tab_list)$", RegexOptions.IgnoreCase);
+
+    private static bool IsFileCreationRequest(string objective, IEnumerable<ConversationMessage> messages)
+    {
+        const string intent = @"(?<![\p{L}\p{N}_])(?:crea|crear|cree|crees|creame|cr[eé]ame|escribe|escribir|guarda|guardar|genera|generar|implementa|implementar|desarrolla|desarrollar|construye|construir|haz|hacer|create|write|save|generate|implement|build)(?![\p{L}\p{N}_])";
+        var request = new Regex(intent, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        return request.IsMatch(objective) || messages.Any(message => message.Role == "user"
+            && !message.IsInternal && request.IsMatch(message.Content));
+    }
+
+    private static bool IsNewProjectRequest(string objective, IEnumerable<ConversationMessage> messages)
+    {
+        const string intent = @"(?<![\p{L}\p{N}_])(?:crea(?:r|me)?|construye|construir|genera(?:r)?|inicia(?:r)?|build|create|scaffold)(?![\p{L}\p{N}_]).{0,48}(?:proyecto|aplicaci[oó]n|app|sitio(?:\s+web)?|dashboard|portal)(?![\p{L}\p{N}_])";
+        var request = new Regex(intent, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline);
+        return request.IsMatch(objective) || messages.Any(message => message.Role == "user"
+            && !message.IsInternal && request.IsMatch(message.Content));
+    }
+
+    private static bool HasValidToolArguments(string arguments)
+    {
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(arguments);
+            return document.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object;
+        }
+        catch (System.Text.Json.JsonException) { return false; }
+    }
+
+    internal static IReadOnlyList<ConversationMessage> RecentHistory(TaskConversation task, int maxChars = 96_000, int perMessage = 16_000)
+    {
+        // Los mensajes ya cubiertos por el resumen de compactación no se reenvían.
+        var messages = task.Messages.Skip(Math.Min(task.SummarizedCount, task.Messages.Count)).TakeLast(40).ToArray();
+        var units = new List<IReadOnlyList<ConversationMessage>>();
+        for (var i = 0; i < messages.Length; i++)
+        {
+            var message = messages[i];
+            if (message.ToolCalls is { Count: > 0 } calls)
+            {
+                var j = i + 1;
+                var replies = new List<ConversationMessage>();
+                while (j < messages.Length && messages[j].Role == "tool") replies.Add(messages[j++]);
+                if (replies.Count == calls.Count && calls.All(call => replies.Count(reply => reply.ToolCallId == call.Id) == 1))
+                {
+                    replies.Insert(0, WithClippedArguments(message, perMessage));
+                    units.Add(replies);
+                }
+                i = j - 1;
+            }
+            else if (message.Role is "user" or "assistant") units.Add([message]);
+        }
+
+        var total = 0;
+        var retained = new List<IReadOnlyList<ConversationMessage>>();
+        for (var i = units.Count - 1; i >= 0; i--)
+        {
+            var size = units[i].Sum(message => Math.Min(perMessage, message.Content.Length)
+                + (message.ToolCalls?.Sum(call => call.Function.Arguments.Length) ?? 0));
+            // The newest unit is always kept (already clipped per message); otherwise an oversized
+            // last step would leave the model without the latest user request or tool result.
+            if (total + size > maxChars && retained.Count > 0) break;
+            total += size;
+            retained.Add(units[i]);
+        }
+        retained.Reverse();
+        if (retained.Count > 0 && retained[0][0].Role != "user")
+        {
+            var lastUser = messages.LastOrDefault(message => message.Role == "user");
+            if (lastUser is not null && !retained.Any(group => group.Contains(lastUser)))
+                retained.Insert(0, [lastUser]);
+        }
+        var summary = string.IsNullOrWhiteSpace(task.Summary) ? [] : new[]
+        {
+            new ConversationMessage { Role = "user", Content = "Resumen del trabajo previo en este hilo (contexto compactado; los mensajes originales ya no se envían):\n" + task.Summary }
+        };
+        return summary.Concat(retained.SelectMany(group => group.Select(message => message.Content.Length <= perMessage
+            ? message
+            : new ConversationMessage { Role = message.Role, Content = Limit(message.Content, perMessage), Images = message.Images,
+                ToolCalls = message.ToolCalls, ToolCallId = message.ToolCallId, ToolName = message.ToolName }))).ToArray();
+    }
+
+    private static string Limit(string value, int length) => value.Length <= length ? value : value[..length] + "\n… recortado …";
+
+    /// <summary>
+    /// Shortens oversized tool-call arguments in the replayed history (e.g. a whole file sent to workspace_write_file)
+    /// while keeping them valid JSON, since chat templates may parse the arguments.
+    /// </summary>
+    private static ConversationMessage WithClippedArguments(ConversationMessage message, int perMessage)
+    {
+        var budget = Math.Max(600, perMessage / 2);
+        if (message.ToolCalls is not { Count: > 0 } calls || calls.Sum(call => call.Function.Arguments.Length) <= budget)
+            return message;
+        var perCall = Math.Max(300, budget / calls.Count);
+        return new ConversationMessage
+        {
+            Role = message.Role, Content = message.Content, ToolCallId = message.ToolCallId, ToolName = message.ToolName,
+            IsInternal = message.IsInternal, CreatedAt = message.CreatedAt,
+            ToolCalls = calls.Select(call => new ChatToolCall
+            {
+                Id = call.Id, Type = call.Type, ExtraContent = call.ExtraContent,
+                Function = new ChatToolFunction { Name = call.Function.Name, Arguments = ClipArguments(call.Function.Arguments, perCall) }
+            }).ToList()
+        };
+    }
+
+    internal static string ClipArguments(string arguments, int maxChars)
+    {
+        if (arguments.Length <= maxChars) return arguments;
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(arguments) is System.Text.Json.Nodes.JsonObject obj)
+            {
+                var keep = Math.Max(120, maxChars / Math.Max(1, obj.Count) / 2);
+                foreach (var (key, value) in obj.ToList())
+                    if (value is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var text) && text.Length > keep)
+                        obj[key] = text[..keep] + $"… [{text.Length - keep:N0} caracteres omitidos del historial; la herramienta recibió el valor completo]";
+                var clipped = obj.ToJsonString();
+                if (clipped.Length <= maxChars * 2) return clipped;
+            }
+        }
+        catch (System.Text.Json.JsonException) { }
+        return System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string>
+        {
+            ["_omitido"] = $"Argumentos de {arguments.Length:N0} caracteres omitidos del historial; la herramienta recibió el valor completo."
+        });
+    }
+}
+

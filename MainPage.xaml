@@ -1,0 +1,1214 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="NexoraAI.MainPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:vm="using:NexoraAI.ViewModels"
+    xmlns:agent="using:NexoraAI.Agent"
+    xmlns:views="using:NexoraAI.Views"
+    mc:Ignorable="d"
+    Background="{ThemeResource SolBg}">
+
+    <Page.Resources>
+        <views:PassThroughConverter x:Key="PassThrough" />
+
+        <!-- ======================= Árbol de proyectos ======================= -->
+        <DataTemplate x:Key="ProjectNodeTemplate" x:DataType="vm:ProjectNode">
+            <TreeViewItem ItemsSource="{x:Bind Threads}" IsExpanded="{x:Bind IsExpanded, Mode=TwoWay}" Padding="0,2" MinHeight="30">
+                <TreeViewItem.ContextFlyout>
+                    <MenuFlyout>
+                        <MenuFlyoutItem Text="Nuevo hilo en este proyecto" Tag="{x:Bind}" Click="ProjectNewThread_Click" />
+                        <MenuFlyoutItem Text="Abrir carpeta en el Explorador" Tag="{x:Bind}" Click="ProjectReveal_Click" />
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem Text="Quitar proyecto" Tag="{x:Bind}" Click="ProjectRemove_Click" />
+                    </MenuFlyout>
+                </TreeViewItem.ContextFlyout>
+                <Grid ColumnSpacing="6" ToolTipService.ToolTip="{x:Bind Path}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" FontSize="13" Foreground="{ThemeResource SolTextStrong}" TextTrimming="CharacterEllipsis" />
+                    <Ellipse Grid.Column="1" Width="6" Height="6" Fill="{StaticResource SolCyan}" Visibility="{x:Bind views:Ui.Visible(IsActive), Mode=OneWay}" />
+                </Grid>
+            </TreeViewItem>
+        </DataTemplate>
+
+        <DataTemplate x:Key="ThreadNodeTemplate" x:DataType="vm:ThreadNode">
+            <TreeViewItem Padding="0" MinHeight="28">
+                <TreeViewItem.ContextFlyout>
+                    <MenuFlyout>
+                        <MenuFlyoutItem Text="Eliminar hilo" Tag="{x:Bind}" Click="ThreadDelete_Click" />
+                    </MenuFlyout>
+                </TreeViewItem.ContextFlyout>
+                <Border Background="{x:Bind views:Ui.ActiveBackground(IsActive), Mode=OneWay}" CornerRadius="4" Padding="6,3" Margin="-4,0,4,0">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Ellipse Width="6" Height="6" VerticalAlignment="Center" Fill="{x:Bind views:Ui.ThreadDot(IsRunning), Mode=OneWay}" />
+                        <TextBlock Grid.Column="1" Text="{x:Bind Title, Mode=OneWay}" FontSize="12.5" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource SolText}" ToolTipService.ToolTip="{x:Bind Title, Mode=OneWay}" />
+                        <TextBlock Grid.Column="2" Text="{x:Bind Age, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="10.5" Foreground="{ThemeResource SolTextMuted}" VerticalAlignment="Center" />
+                    </Grid>
+                </Border>
+            </TreeViewItem>
+        </DataTemplate>
+
+        <views:TreeTemplateSelector x:Key="TreeSelector" Project="{StaticResource ProjectNodeTemplate}" Thread="{StaticResource ThreadNodeTemplate}" />
+
+        <!-- ======================= Pasos de ejecución ======================= -->
+        <DataTemplate x:Key="TextStepTemplate" x:DataType="vm:AssistantTextStep">
+            <Grid ColumnSpacing="9" Padding="0,2,0,2">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="16" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <views:BrainIcon Width="15" Height="15" VerticalAlignment="Top" Margin="0,2,0,0"
+                                 Stroke="{StaticResource SolCyan}" Spark="{StaticResource SolViolet}" IsAnimating="{x:Bind IsStreaming, Mode=OneWay}" />
+                <StackPanel Grid.Column="1" Spacing="3">
+                    <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontWeight="SemiBold" FontSize="13.5" Foreground="{ThemeResource SolTextBright}" TextWrapping="Wrap"
+                               Visibility="{x:Bind views:Ui.Visible(HasTitle), Mode=OneWay}" />
+                    <RichTextBlock views:Markdown.Text="{x:Bind Body, Mode=OneWay}" FontSize="13.5" LineHeight="21" Foreground="{ThemeResource SolTextBright}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                </StackPanel>
+            </Grid>
+        </DataTemplate>
+
+        <DataTemplate x:Key="ThinkStepTemplate" x:DataType="vm:ThinkStep">
+            <StackPanel Spacing="4">
+                <Button Style="{StaticResource GhostButton}" Command="{x:Bind ToggleCommand}" HorizontalAlignment="Left" Padding="0,2">
+                    <StackPanel Orientation="Horizontal" Spacing="9">
+                        <views:BrainIcon Width="15" Height="15" Stroke="{StaticResource SolViolet}" Spark="{StaticResource SolCyan}" IsAnimating="{x:Bind IsLive, Mode=OneWay}" />
+                        <TextBlock Text="{x:Bind Header, Mode=OneWay}" Style="{StaticResource MonoText}" Foreground="{StaticResource SolViolet}" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+                <Border BorderBrush="{StaticResource SolViolet}" BorderThickness="2,0,0,0" Background="{StaticResource SolVioletSoft}" CornerRadius="0,4,4,0" Padding="12,8" Margin="6,0,0,0"
+                        Visibility="{x:Bind views:Ui.Visible(IsExpanded), Mode=OneWay}">
+                    <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto">
+                        <TextBlock Text="{x:Bind Text, Mode=OneWay}" Style="{StaticResource MonoText}" FontStyle="Italic" TextWrapping="Wrap" IsTextSelectionEnabled="True" Foreground="{ThemeResource SolTextMuted}" />
+                    </ScrollViewer>
+                </Border>
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="ToolStepTemplate" x:DataType="vm:ToolStep">
+            <StackPanel Spacing="0">
+                <Button Style="{StaticResource GhostButton}" Command="{x:Bind ToggleCommand}" Padding="0" HorizontalAlignment="Stretch" ToolTipService.ToolTip="{x:Bind Display}">
+                    <Border Background="{ThemeResource SolInset}" BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1" CornerRadius="5" Padding="12,7">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="&gt;_" Style="{StaticResource MonoText}" Foreground="{ThemeResource SolTextMuted}" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1" Text="{x:Bind Display}" Style="{StaticResource MonoText}" Foreground="{ThemeResource SolTextStrong}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBlock Text="{x:Bind Summary, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="10.5" Foreground="{ThemeResource SolTextMuted}" VerticalAlignment="Center" />
+                                <ProgressRing Width="16" Height="16" MinWidth="16" MinHeight="16" IsActive="{x:Bind IsRunning, Mode=OneWay}" Visibility="{x:Bind views:Ui.Visible(IsRunning), Mode=OneWay}" />
+                                <TextBlock Text="{x:Bind views:Ui.ToolStatusGlyph(IsRunning, Failed), Mode=OneWay}" Foreground="{x:Bind views:Ui.ToolStatusBrush(IsRunning, Failed), Mode=OneWay}" FontWeight="Bold" VerticalAlignment="Center"
+                                           Visibility="{x:Bind views:Ui.Collapsed(IsRunning), Mode=OneWay}" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                </Button>
+                <Border Background="{ThemeResource SolInset}" BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1,0,1,1" CornerRadius="0,0,5,5" Padding="12,8" Margin="0,-2,0,0"
+                        Visibility="{x:Bind views:Ui.Visible(IsExpanded), Mode=OneWay}">
+                    <ScrollViewer MaxHeight="300" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled">
+                        <TextBlock Text="{x:Bind Output, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="11.5" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                    </ScrollViewer>
+                </Border>
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="FileEditStepTemplate" x:DataType="vm:FileEditStep">
+            <Button Command="{x:Bind OpenCommand}" Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Padding="0"
+                    ToolTipService.ToolTip="Ver el diff en el panel CAMBIOS">
+                <Border Background="{ThemeResource SolInset}" BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1" CornerRadius="5" Padding="10,6">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock Text="▥" Foreground="{StaticResource SolCyan}" FontSize="12" VerticalAlignment="Center" />
+                        <TextBlock Style="{StaticResource MonoText}" VerticalAlignment="Center">
+                            <Run Text="archivo editado:" Foreground="{StaticResource SolCyan}" />
+                            <Run Text="{x:Bind Path}" FontWeight="SemiBold" Foreground="{ThemeResource SolTextStrong}" />
+                        </TextBlock>
+                        <TextBlock Style="{StaticResource MonoText}" FontSize="11" VerticalAlignment="Center">
+                            <Run Text="{x:Bind views:Ui.Plus(Added)}" Foreground="{StaticResource SolGreen}" />
+                            <Run Text="{x:Bind views:Ui.Minus(Removed)}" Foreground="{StaticResource SolRed}" />
+                        </TextBlock>
+                    </StackPanel>
+                </Border>
+            </Button>
+        </DataTemplate>
+
+        <DataTemplate x:Key="ApprovalStepTemplate" x:DataType="vm:ApprovalStep">
+            <Border Background="{x:Bind views:Ui.ApprovalSoft(IsGuardrail)}" BorderBrush="{x:Bind views:Ui.ApprovalBrush(IsGuardrail)}" BorderThickness="1" CornerRadius="6" Padding="14,12">
+                <StackPanel Spacing="10">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock Text="{x:Bind views:Ui.ApprovalGlyph(IsGuardrail)}" FontSize="14" />
+                        <TextBlock Text="{x:Bind Title}" FontWeight="SemiBold" Foreground="{x:Bind views:Ui.ApprovalBrush(IsGuardrail)}" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <Border Background="{ThemeResource SolInset}" CornerRadius="4" Padding="10,8">
+                        <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled">
+                            <TextBlock Text="{x:Bind Details}" Style="{StaticResource MonoText}" FontSize="11.5" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                        </ScrollViewer>
+                    </Border>
+                    <StackPanel Orientation="Horizontal" Spacing="8" Visibility="{x:Bind views:Ui.Visible(IsPending), Mode=OneWay}">
+                        <Button Command="{x:Bind ApproveCommand}" Background="{StaticResource SolGreen}" Foreground="{StaticResource SolOnAccent}" BorderThickness="0" CornerRadius="4" Padding="12,5">
+                            <TextBlock Text="✓ Autorizar ejecución" FontFamily="{StaticResource MonoFont}" FontSize="12" />
+                        </Button>
+                        <Button Command="{x:Bind RejectCommand}" Style="{StaticResource FlatButton}" BorderBrush="{StaticResource SolRed}" Foreground="{StaticResource SolRed}">
+                            <TextBlock Text="✕ Rechazar" />
+                        </Button>
+                    </StackPanel>
+                    <TextBlock Text="{x:Bind Resolution, Mode=OneWay}" Style="{StaticResource MonoText}" Visibility="{x:Bind views:Ui.Collapsed(IsPending), Mode=OneWay}" />
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+
+        <DataTemplate x:Key="QuestionStepTemplate" x:DataType="vm:QuestionStep">
+            <Border Background="{x:Bind views:Ui.ApprovalSoft(x:False)}" BorderBrush="{x:Bind views:Ui.ApprovalBrush(x:False)}" BorderThickness="1" CornerRadius="6" Padding="14,12">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="{x:Bind Question}" FontWeight="SemiBold" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                    <StackPanel Spacing="8" Visibility="{x:Bind views:Ui.Visible(IsPending), Mode=OneWay}">
+                        <ItemsControl ItemsSource="{x:Bind Options}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:QuestionOption">
+                                    <Button Command="{x:Bind SelectCommand}" Style="{StaticResource FlatButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Margin="0,0,0,6">
+                                        <TextBlock Text="{x:Bind Label}" TextWrapping="Wrap" />
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBox Text="{x:Bind Answer, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="Escribe otra respuesta…" AutomationProperties.Name="Respuesta a la pregunta del agente" TextWrapping="Wrap" AcceptsReturn="True" MaxHeight="140" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button Command="{x:Bind SendCommand}" Background="{StaticResource SolGreen}" Foreground="{StaticResource SolOnAccent}" BorderThickness="0" CornerRadius="4" Padding="12,5">
+                                <TextBlock Text="Responder" FontSize="12" />
+                            </Button>
+                            <Button Command="{x:Bind SkipCommand}" Style="{StaticResource FlatButton}">
+                                <TextBlock Text="Que decida el agente" />
+                            </Button>
+                        </StackPanel>
+                    </StackPanel>
+                    <TextBlock Text="{x:Bind Resolution, Mode=OneWay}" Style="{StaticResource MonoText}" TextWrapping="Wrap" Visibility="{x:Bind views:Ui.Collapsed(IsPending), Mode=OneWay}" />
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+
+        <DataTemplate x:Key="InfoStepTemplate" x:DataType="vm:InfoStep">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Text="{x:Bind views:Ui.InfoGlyph(Success)}" Foreground="{x:Bind views:Ui.InfoBrush(Success)}" FontWeight="Bold" />
+                <TextBlock Text="{x:Bind Text}" Style="{StaticResource MonoText}" Foreground="{x:Bind views:Ui.InfoBrush(Success)}" />
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="ErrorStepTemplate" x:DataType="vm:ErrorStep">
+            <Border Background="{StaticResource SolRedSoft}" BorderBrush="{StaticResource SolRed}" BorderThickness="1" CornerRadius="5" Padding="12,8">
+                <TextBlock Text="{x:Bind Message}" Style="{StaticResource MonoText}" Foreground="{StaticResource SolRed}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+            </Border>
+        </DataTemplate>
+
+        <DataTemplate x:Key="SteerStepTemplate" x:DataType="vm:SteerStep">
+            <StackPanel HorizontalAlignment="Right" MaxWidth="560" Spacing="3" Margin="0,4">
+                <Border Background="{ThemeResource SolBubble}" BorderBrush="{ThemeResource SolBubbleBorder}" BorderThickness="1" CornerRadius="10,10,2,10" Padding="12,8">
+                    <StackPanel Spacing="6">
+                        <ItemsControl ItemsSource="{x:Bind Images}" Visibility="{x:Bind views:Ui.Visible(HasImages)}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="6" /></ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:ImageRef">
+                                    <Button Padding="0" BorderThickness="0" Background="Transparent" Tag="{x:Bind Path}" Click="OpenImage_Click" ToolTipService.ToolTip="Abrir imagen">
+                                        <Border CornerRadius="6" BorderBrush="{ThemeResource SolBubbleBorder}" BorderThickness="1">
+                                            <Image Source="{x:Bind Thumb}" Height="80" MaxWidth="150" Stretch="Uniform" />
+                                        </Border>
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Text="{x:Bind Text}" Foreground="{ThemeResource SolBubbleText}" TextWrapping="Wrap" IsTextSelectionEnabled="True" FontSize="13.5" LineHeight="20"
+                                   Visibility="{x:Bind views:Ui.Visible(HasText)}" />
+                    </StackPanel>
+                </Border>
+                <TextBlock Text="entregado durante la ejecución" HorizontalAlignment="Right" Style="{StaticResource MonoText}" FontSize="10" Foreground="{ThemeResource SolTextMuted}" />
+            </StackPanel>
+        </DataTemplate>
+
+        <views:StepTemplateSelector x:Key="StepSelector" Steer="{StaticResource SteerStepTemplate}"
+            Text="{StaticResource TextStepTemplate}" Think="{StaticResource ThinkStepTemplate}" Tool="{StaticResource ToolStepTemplate}"
+            FileEdit="{StaticResource FileEditStepTemplate}" Approval="{StaticResource ApprovalStepTemplate}" Question="{StaticResource QuestionStepTemplate}"
+            Info="{StaticResource InfoStepTemplate}" Error="{StaticResource ErrorStepTemplate}" />
+
+        <!-- ======================= Línea de tiempo ======================= -->
+        <DataTemplate x:Key="WelcomeTemplate" x:DataType="vm:WelcomeItem">
+            <Border Style="{StaticResource CardBorder}" Padding="28,26" Margin="0,48,0,0" HorizontalAlignment="Center" MaxWidth="560">
+                <StackPanel Spacing="12">
+                    <views:BrainIcon Width="44" Height="44" HorizontalAlignment="Left" Stroke="{StaticResource SolViolet}" Spark="{StaticResource SolCyan}" />
+                    <TextBlock Text="El agente está listo para recibir tareas" FontSize="20" FontWeight="SemiBold" Foreground="{ThemeResource SolTextStrong}" TextWrapping="Wrap" />
+                    <TextBlock Style="{StaticResource BodyText}" Text="Describe un objetivo de ingeniería: el agente razonará, leerá y editará archivos, ejecutará comandos y herramientas MCP en tu PC hasta completarlo." />
+                    <StackPanel Spacing="4" Margin="0,4,0,0">
+                        <TextBlock Style="{StaticResource MonoText}" TextWrapping="Wrap">
+                            <Run Text="carpeta  " Foreground="{ThemeResource SolTextMuted}" /><Run Text="{x:Bind Workspace}" Foreground="{StaticResource SolCyan}" />
+                        </TextBlock>
+                        <TextBlock Style="{StaticResource MonoText}">
+                            <Run Text="motor    " Foreground="{ThemeResource SolTextMuted}" /><Run Text="{x:Bind Provider}" Foreground="{StaticResource SolBlue}" />
+                        </TextBlock>
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource MonoText}" FontSize="11" Foreground="{ThemeResource SolTextMuted}" Text="Ctrl+Enter envía · Esc detiene · + adjunta archivos" />
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+
+        <DataTemplate x:Key="UserTemplate" x:DataType="vm:UserMessageItem">
+            <StackPanel HorizontalAlignment="Right" MaxWidth="640" Spacing="4">
+                <Border Background="{ThemeResource SolBubble}" BorderBrush="{ThemeResource SolBubbleBorder}" BorderThickness="1" CornerRadius="10,10,2,10" Padding="14,10">
+                    <StackPanel Spacing="6">
+                        <ItemsControl ItemsSource="{x:Bind Images}" Visibility="{x:Bind views:Ui.Visible(HasImages)}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="6" /></ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:ImageRef">
+                                    <Button Padding="0" BorderThickness="0" Background="Transparent" Tag="{x:Bind Path}" Click="OpenImage_Click" ToolTipService.ToolTip="Abrir imagen">
+                                        <Border CornerRadius="6" BorderBrush="{ThemeResource SolBubbleBorder}" BorderThickness="1">
+                                            <Image Source="{x:Bind Thumb}" Height="96" MaxWidth="180" Stretch="Uniform" />
+                                        </Border>
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Text="{x:Bind Text}" Foreground="{ThemeResource SolBubbleText}" TextWrapping="Wrap" IsTextSelectionEnabled="True" FontSize="13.5" LineHeight="20"
+                                   Visibility="{x:Bind views:Ui.Visible(HasText)}" />
+                        <ItemsControl ItemsSource="{x:Bind Attachments}" Visibility="{x:Bind views:Ui.Visible(HasAttachments)}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="6" /></ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="x:String">
+                                    <Border Background="{ThemeResource SolHover}" CornerRadius="3" Padding="6,1">
+                                        <TextBlock Text="{x:Bind}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{ThemeResource SolBubbleText}" />
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </Border>
+                <TextBlock Text="{x:Bind Time}" HorizontalAlignment="Right" Style="{StaticResource MonoText}" FontSize="10" Foreground="{ThemeResource SolTextMuted}" />
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="RunBlockTemplate" x:DataType="vm:RunBlockItem">
+            <StackPanel Spacing="8">
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                    <Button Style="{StaticResource GhostButton}" Command="{x:Bind ToggleCommand}" HorizontalAlignment="Left" Padding="2,2,6,2">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <TextBlock Text="{x:Bind Chevron, Mode=OneWay}" Style="{StaticResource MonoText}" Foreground="{ThemeResource SolTextMuted}" Width="10" VerticalAlignment="Center" />
+                            <TextBlock Text="{x:Bind Header, Mode=OneWay}" Style="{StaticResource MonoText}" Foreground="{ThemeResource SolTextMuted}" VerticalAlignment="Center" />
+                            <ProgressRing Width="16" Height="16" MinWidth="16" MinHeight="16" IsActive="{x:Bind IsRunning, Mode=OneWay}" Visibility="{x:Bind views:Ui.Visible(IsRunning), Mode=OneWay}" />
+                        </StackPanel>
+                    </Button>
+                    <Button Style="{StaticResource FlatButton}" Command="{x:Bind UndoCommand}" Padding="8,1" MinHeight="22" FontSize="11"
+                            BorderBrush="{StaticResource SolCyan}" Foreground="{StaticResource SolCyan}" VerticalAlignment="Center"
+                            Visibility="{x:Bind views:Ui.Visible(CanUndo), Mode=OneWay}" AutomationProperties.Name="Deshacer ejecución"
+                            ToolTipService.ToolTip="Restaurar los archivos al estado anterior a esta ejecución" Content="↺ Deshacer" />
+                </StackPanel>
+                <Border BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1,0,0,0" Margin="6,0,0,0" Padding="14,2,0,4"
+                        Visibility="{x:Bind views:Ui.Visible(IsExpanded), Mode=OneWay}">
+                    <ItemsControl ItemsSource="{x:Bind VisibleSteps, Mode=OneWay}" ItemTemplateSelector="{StaticResource StepSelector}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate><StackPanel Spacing="10" /></ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                    </ItemsControl>
+                </Border>
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="FinalTemplate" x:DataType="vm:AssistantFinalItem">
+            <StackPanel HorizontalAlignment="Left" MaxWidth="760" Spacing="2">
+                <Border Style="{StaticResource CardBorder}" Padding="18,14,18,8">
+                    <RichTextBlock views:Markdown.Text="{x:Bind Text}" FontSize="13.5" LineHeight="21" Foreground="{ThemeResource SolTextBright}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                </Border>
+                <!-- Acciones de la respuesta: copiar, escuchar en voz alta y hora -->
+                <StackPanel Orientation="Horizontal" Spacing="2" Margin="4,0,0,0">
+                    <Button Style="{StaticResource GhostButton}" Width="28" Height="26" Padding="0" Tag="{x:Bind}" Click="FinalCopy_Click"
+                            ToolTipService.ToolTip="Copiar respuesta" AutomationProperties.Name="Copiar respuesta">
+                        <FontIcon Glyph="&#xE8C8;" FontSize="12" Foreground="{ThemeResource SolTextMuted}" />
+                    </Button>
+                    <Button Style="{StaticResource GhostButton}" Width="28" Height="26" Padding="0" Tag="{x:Bind}" Click="FinalSpeak_Click"
+                            ToolTipService.ToolTip="{x:Bind SpeakTip, Mode=OneWay}" AutomationProperties.Name="{x:Bind SpeakTip, Mode=OneWay}">
+                        <FontIcon Glyph="{x:Bind SpeakGlyph, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource SolTextMuted}" />
+                    </Button>
+                    <TextBlock Text="{x:Bind Time}" Style="{StaticResource MonoText}" FontSize="10.5" Foreground="{ThemeResource SolTextMuted}"
+                               VerticalAlignment="Center" Margin="6,0,0,0" Visibility="{x:Bind views:Ui.Visible(HasTime)}" />
+                </StackPanel>
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="GitFileTemplate" x:DataType="vm:GitFileItem">
+            <Button Style="{StaticResource GhostButton}" Padding="0" Margin="0,0,0,2" Tag="{x:Bind}" Click="GitFile_Click" HorizontalAlignment="Stretch" ToolTipService.ToolTip="{x:Bind Path}">
+                <Border Background="{ThemeResource SolInset}" BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1" CornerRadius="4" Padding="5,3">
+                    <Grid ColumnSpacing="6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Border Width="17" Height="17" CornerRadius="3" BorderThickness="1" BorderBrush="{x:Bind views:Ui.BadgeBrush(Code)}" VerticalAlignment="Center">
+                            <TextBlock Text="{x:Bind Badge}" FontFamily="{StaticResource MonoFont}" FontSize="9.5" FontWeight="Bold" Foreground="{x:Bind views:Ui.BadgeBrush(Code)}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <TextBlock Grid.Column="1" Text="{x:Bind Path}" Style="{StaticResource MonoText}" FontSize="10.5" Foreground="{ThemeResource SolTextStrong}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="2" Style="{StaticResource MonoText}" FontSize="10" VerticalAlignment="Center">
+                            <Run Text="{x:Bind views:Ui.Plus(Added)}" Foreground="{StaticResource SolGreen}" />
+                            <Run Text="/" Foreground="{ThemeResource SolTextMuted}" />
+                            <Run Text="{x:Bind views:Ui.Minus(Removed)}" Foreground="{StaticResource SolRed}" />
+                        </TextBlock>
+                    </Grid>
+                </Border>
+            </Button>
+        </DataTemplate>
+
+        <views:TimelineTemplateSelector x:Key="TimelineSelector" Welcome="{StaticResource WelcomeTemplate}" User="{StaticResource UserTemplate}" RunBlock="{StaticResource RunBlockTemplate}" Final="{StaticResource FinalTemplate}" />
+    </Page.Resources>
+
+    <Grid x:Name="LayoutRoot">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="SidebarColumn" Width="260" MinWidth="200" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" MinWidth="440" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition x:Name="InspectorColumn" Width="320" MinWidth="250" />
+        </Grid.ColumnDefinitions>
+
+        <!-- ============================ PANEL IZQUIERDO ============================ -->
+        <Grid Background="{ThemeResource SolPanel}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <Grid Padding="14,12,10,10" ColumnSpacing="6" BorderBrush="{ThemeResource SolLine}" BorderThickness="0,0,0,1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <TextBlock Text="▥" Foreground="{StaticResource SolCyan}" VerticalAlignment="Center" />
+                    <TextBlock Text="Proyectos" FontWeight="SemiBold" FontSize="14" Foreground="{ThemeResource SolTextStrong}" />
+                </StackPanel>
+                <Button Grid.Column="1" Style="{StaticResource FlatButton}" Padding="7,3" Command="{x:Bind ViewModel.AddProjectCommand}" ToolTipService.ToolTip="Abrir carpeta de proyecto">
+                    <FontIcon Glyph="&#xE8F4;" FontSize="13" />
+                </Button>
+                <Button Grid.Column="2" Style="{StaticResource FlatButton}" Content="+ Nuevo hilo" Command="{x:Bind ViewModel.NewThreadCommand}" Foreground="{StaticResource SolCyan}" />
+            </Grid>
+
+            <Grid Grid.Row="1">
+                <TreeView x:Name="ProjectTree" Padding="6,6,4,6" SelectionMode="None" CanDragItems="False" AllowDrop="False" CanReorderItems="False"
+                          ItemsSource="{x:Bind ViewModel.Projects}" ItemTemplateSelector="{StaticResource TreeSelector}" ItemInvoked="ProjectTree_ItemInvoked" />
+                <StackPanel VerticalAlignment="Center" Margin="22" Spacing="10" Visibility="{x:Bind views:Ui.VisibleIfNone(ViewModel.Projects.Count), Mode=OneWay}">
+                    <TextBlock Text="Aún no hay proyectos" Foreground="{ThemeResource SolTextStrong}" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                    <TextBlock Text="Abre la carpeta de un repositorio local para empezar a trabajar con el agente." TextWrapping="Wrap" TextAlignment="Center" FontSize="12" Foreground="{ThemeResource SolTextMuted}" />
+                    <Button HorizontalAlignment="Center" Style="{StaticResource FlatButton}" Content="Abrir carpeta…" Command="{x:Bind ViewModel.AddProjectCommand}" />
+                </StackPanel>
+            </Grid>
+
+            <!-- Servidores MCP -->
+            <StackPanel Grid.Row="2" Padding="12,10,12,8" Spacing="6" BorderBrush="{ThemeResource SolLine}" BorderThickness="0,1,0,0">
+                <Grid>
+                    <TextBlock Text="SERVIDORES MCP · STDIO" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
+                    <Button HorizontalAlignment="Right" Style="{StaticResource GhostButton}" Content="+" FontFamily="{StaticResource MonoFont}" Foreground="{StaticResource SolCyan}"
+                            Command="{x:Bind ViewModel.AddMcpServerCommand}" ToolTipService.ToolTip="Añadir servidor MCP" />
+                </Grid>
+                <ScrollViewer MaxHeight="150" VerticalScrollBarVisibility="Auto">
+                    <ItemsControl ItemsSource="{x:Bind ViewModel.Mcp.Servers}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate><StackPanel Spacing="5" /></ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="agent:McpServerState">
+                                <Button Style="{StaticResource GhostButton}" Padding="0" Tag="{x:Bind}" Click="McpServer_Click" HorizontalAlignment="Stretch">
+                                    <Button.ContextFlyout>
+                                        <MenuFlyout>
+                                            <MenuFlyoutItem Text="Iniciar / detener" Tag="{x:Bind}" Click="McpServer_Click" />
+                                            <MenuFlyoutItem Text="Ver registro" Tag="{x:Bind}" Click="McpLog_Click" />
+                                            <MenuFlyoutSeparator />
+                                            <MenuFlyoutItem Text="Quitar servidor" Tag="{x:Bind}" Click="McpRemove_Click" />
+                                        </MenuFlyout>
+                                    </Button.ContextFlyout>
+                                    <ToolTipService.ToolTip>
+                                        <ToolTip Content="{x:Bind Detail}" />
+                                    </ToolTipService.ToolTip>
+                                    <Border Background="{ThemeResource SolInset}" BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1" CornerRadius="4" Padding="9,6">
+                                        <Grid ColumnSpacing="6">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Style="{StaticResource MonoText}" TextTrimming="CharacterEllipsis">
+                                                <Run Text="mcp:" Foreground="{ThemeResource SolTextMuted}" /><Run Text="{x:Bind Name}" Foreground="{ThemeResource SolTextStrong}" />
+                                            </TextBlock>
+                                            <TextBlock Grid.Column="1" Text="{x:Bind Status, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="10.5"
+                                                       Foreground="{x:Bind views:Ui.McpBrush(IsRunning, Error), Mode=OneWay}" VerticalAlignment="Center" />
+                                        </Grid>
+                                    </Border>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+                <TextBlock Text="Sin servidores. Pulsa + para conectar filesystem, git, github, sqlite…" TextWrapping="Wrap" FontSize="11.5" Foreground="{ThemeResource SolTextMuted}"
+                           Visibility="{x:Bind views:Ui.VisibleIfNone(ViewModel.Mcp.Servers.Count), Mode=OneWay}" />
+            </StackPanel>
+
+            <!-- Telemetría -->
+            <Border Grid.Row="3" Margin="10,4,10,8" Background="{ThemeResource SolInset}" BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1" CornerRadius="6" Padding="12,10">
+                <StackPanel Spacing="7">
+                    <Grid ColumnSpacing="6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock FontSize="12" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind ViewModel.Telemetry.GpuName, Mode=OneWay}">
+                            <Run Text="PC Local" FontWeight="SemiBold" Foreground="{ThemeResource SolTextStrong}" />
+                            <Run Text="·" Foreground="{ThemeResource SolTextMuted}" />
+                            <Run Text="{x:Bind ViewModel.Telemetry.GpuName, Mode=OneWay}" FontSize="10.5" Foreground="{ThemeResource SolTextMuted}" />
+                        </TextBlock>
+                        <TextBlock Grid.Column="1" Text="NATIVO" Style="{StaticResource MonoText}" FontSize="10" Foreground="{StaticResource SolCyan}" VerticalAlignment="Center" />
+                    </Grid>
+                    <StackPanel Spacing="3">
+                        <Grid>
+                            <TextBlock FontSize="12"><Run Text="VRAM" FontWeight="SemiBold" Foreground="{ThemeResource SolTextStrong}" /><Run Text=" · " Foreground="{ThemeResource SolTextMuted}" /><Run Text="{x:Bind ViewModel.Telemetry.VramText, Mode=OneWay}" FontSize="10.5" Foreground="{ThemeResource SolTextMuted}" /></TextBlock>
+                            <TextBlock HorizontalAlignment="Right" Text="{x:Bind views:Ui.Percent(ViewModel.Telemetry.VramPercent), Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="11" />
+                        </Grid>
+                        <ProgressBar Value="{x:Bind ViewModel.Telemetry.VramPercent, Mode=OneWay}" Maximum="100" Foreground="{StaticResource SolCyan}" Background="{ThemeResource SolLineStrong}" MinHeight="4" CornerRadius="2" />
+                    </StackPanel>
+                    <StackPanel Spacing="3">
+                        <Grid>
+                            <TextBlock FontSize="12"><Run Text="RAM" FontWeight="SemiBold" Foreground="{ThemeResource SolTextStrong}" /><Run Text=" · " Foreground="{ThemeResource SolTextMuted}" /><Run Text="{x:Bind ViewModel.Telemetry.RamText, Mode=OneWay}" FontSize="10.5" Foreground="{ThemeResource SolTextMuted}" /></TextBlock>
+                            <TextBlock HorizontalAlignment="Right" Text="{x:Bind views:Ui.Percent(ViewModel.Telemetry.RamPercent), Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="11" />
+                        </Grid>
+                        <ProgressBar Value="{x:Bind ViewModel.Telemetry.RamPercent, Mode=OneWay}" Maximum="100" Foreground="{StaticResource SolBlue}" Background="{ThemeResource SolLineStrong}" MinHeight="4" CornerRadius="2" />
+                    </StackPanel>
+                    <StackPanel Spacing="3">
+                        <Grid>
+                            <TextBlock FontSize="12"><Run Text="CPU" FontWeight="SemiBold" Foreground="{ThemeResource SolTextStrong}" /><Run Text=" · " Foreground="{ThemeResource SolTextMuted}" /><Run Text="{x:Bind ViewModel.Telemetry.CpuText, Mode=OneWay}" FontSize="10.5" Foreground="{ThemeResource SolTextMuted}" /></TextBlock>
+                            <TextBlock HorizontalAlignment="Right" Text="{x:Bind views:Ui.Percent(ViewModel.Telemetry.CpuPercent), Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="11" />
+                        </Grid>
+                        <ProgressBar Value="{x:Bind ViewModel.Telemetry.CpuPercent, Mode=OneWay}" Maximum="100" Foreground="{StaticResource SolYellow}" Background="{ThemeResource SolLineStrong}" MinHeight="4" CornerRadius="2" />
+                    </StackPanel>
+                    <Rectangle Height="1" Fill="{ThemeResource SolLine}" Margin="0,2" />
+                    <Grid>
+                        <TextBlock Text="{x:Bind ViewModel.TokensText, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="11" />
+                        <TextBlock HorizontalAlignment="Right" Style="{StaticResource MonoText}" FontSize="10.5">
+                            <Run Text="{x:Bind ViewModel.ProviderName, Mode=OneWay}" Foreground="{ThemeResource SolTextMuted}" />
+                            <Run Text="{x:Bind ViewModel.ProviderBadge, Mode=OneWay}" Foreground="{StaticResource SolCyan}" />
+                        </TextBlock>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <Grid Grid.Row="4" Padding="10,0,10,10" ColumnSpacing="6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <!-- Más acciones: exportar / importar la configuración directamente -->
+                <Button Grid.Column="2" Style="{StaticResource FlatButton}" Width="38" Padding="0" ToolTipService.ToolTip="Más: exportar o importar la configuración" AutomationProperties.Name="Más acciones">
+                    <FontIcon Glyph="&#xE712;" FontSize="14" />
+                    <Button.Flyout>
+                        <MenuFlyout Placement="TopEdgeAlignedRight">
+                            <MenuFlyoutItem Text="Exportar configuración…" Click="ExportConfig_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEDE1;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="Importar configuración…" Click="ImportConfig_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8B5;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutSeparator />
+                            <MenuFlyoutItem Text="Abrir la carpeta de datos" Click="OpenDataFolder_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE838;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                        </MenuFlyout>
+                    </Button.Flyout>
+                </Button>
+                <Button Style="{StaticResource FlatButton}" HorizontalAlignment="Stretch" Command="{x:Bind ViewModel.OpenCapabilitiesCommand}" CommandParameter="0"
+                        ToolTipService.ToolTip="Proveedores y API, capacidades del agente, MCP, Guardrails y apariencia">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE713;" FontSize="13" />
+                        <TextBlock Text="Configuración" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+                <Button Grid.Column="1" Style="{StaticResource FlatButton}" Width="38" Padding="0" ToolTipService.ToolTip="{x:Bind views:Ui.ThemeTip(ViewModel.ThemeName), Mode=OneWay}"
+                        Command="{x:Bind ViewModel.ToggleThemeCommand}" AutomationProperties.Name="Cambiar tema">
+                    <FontIcon Glyph="{x:Bind views:Ui.ThemeGlyph(ViewModel.ThemeName), Mode=OneWay}" FontSize="15" />
+                </Button>
+            </Grid>
+        </Grid>
+
+        <Border x:Name="SidebarSplitter" Grid.Column="1" Width="5" Background="{ThemeResource SolPanel}" BorderBrush="{ThemeResource SolLine}" BorderThickness="0,0,1,0"
+                ManipulationMode="TranslateX" ManipulationDelta="SidebarSplitter_ManipulationDelta" />
+
+        <!-- ============================ PANEL CENTRAL ============================ -->
+        <Grid Grid.Column="2">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Barra superior -->
+            <Grid Padding="16,9,12,9" ColumnSpacing="10" BorderBrush="{ThemeResource SolLine}" BorderThickness="0,0,0,1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <TextBlock Text="◆" Foreground="{StaticResource SolCyan}" FontSize="11" VerticalAlignment="Center" />
+                    <TextBlock Text="{x:Bind ViewModel.WorkspaceName, Mode=OneWay}" FontWeight="SemiBold" Foreground="{ThemeResource SolTextBright}" VerticalAlignment="Center" MaxWidth="220" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="›" Foreground="{ThemeResource SolTextMuted}" VerticalAlignment="Center" />
+                    <Border Style="{StaticResource PillBorder}" CornerRadius="4" Padding="7,2" BorderBrush="{ThemeResource SolLineStrong}" Background="{ThemeResource SolPanel}"
+                            Visibility="{x:Bind views:Ui.Visible(ViewModel.HasBranch), Mode=OneWay}">
+                        <TextBlock Style="{StaticResource MonoText}" FontSize="11.5" Foreground="{StaticResource SolCyan}">
+                            <Run Text="⑂" /> <Run Text="{x:Bind ViewModel.Branch, Mode=OneWay}" />
+                        </TextBlock>
+                    </Border>
+                    <Border x:Name="StatusPill" Style="{StaticResource PillBorder}" Padding="8,3" BorderBrush="{x:Bind views:Ui.PhaseBrush(ViewModel.Phase), Mode=OneWay}"
+                            Background="{x:Bind views:Ui.PhaseSoftBrush(ViewModel.Phase), Mode=OneWay}" RenderTransformOrigin="0.5,0.5"
+                            AutomationProperties.Name="{x:Bind ViewModel.PhaseText, Mode=OneWay}" AutomationProperties.LiveSetting="Polite">
+                        <Border.RenderTransform>
+                            <ScaleTransform x:Name="StatusPillScale" />
+                        </Border.RenderTransform>
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <Ellipse x:Name="StatusDot" Width="7" Height="7" VerticalAlignment="Center" Fill="{x:Bind views:Ui.PhaseBrush(ViewModel.Phase), Mode=OneWay}"
+                                     RenderTransformOrigin="0.5,0.5" Visibility="{x:Bind views:Ui.IsNotReasoning(ViewModel.Phase), Mode=OneWay}">
+                                <Ellipse.RenderTransform>
+                                    <ScaleTransform x:Name="StatusDotScale" />
+                                </Ellipse.RenderTransform>
+                            </Ellipse>
+                            <views:BrainIcon x:Name="StatusBrain" Width="15" Height="15" Stroke="{StaticResource SolViolet}" Spark="{StaticResource SolCyan}" IsAnimating="True"
+                                             RenderTransformOrigin="0.5,0.5" Visibility="{x:Bind views:Ui.IsReasoning(ViewModel.Phase), Mode=OneWay}">
+                                <views:BrainIcon.RenderTransform>
+                                    <ScaleTransform x:Name="StatusBrainScale" />
+                                </views:BrainIcon.RenderTransform>
+                            </views:BrainIcon>
+                            <TextBlock Text="{x:Bind ViewModel.PhaseText, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="11.5" Foreground="{x:Bind views:Ui.PhaseBrush(ViewModel.Phase), Mode=OneWay}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                    <Button Style="{StaticResource FlatButton}" Command="{x:Bind ViewModel.OpenCapabilitiesCommand}" CommandParameter="1" BorderBrush="{StaticResource SolYellow}">
+                        <TextBlock><Run Text="⚡" Foreground="{StaticResource SolYellow}" /><Run Text=" MCP + Guardrails" Foreground="{StaticResource SolYellow}" /></TextBlock>
+                    </Button>
+                    <ComboBox Style="{StaticResource CompactCombo}" MinWidth="190" ItemsSource="{x:Bind ViewModel.Providers}"
+                              SelectedItem="{x:Bind ViewModel.SelectedProvider, Mode=TwoWay, Converter={StaticResource PassThrough}}" ToolTipService.ToolTip="Proveedor de inferencia" />
+                    <Button Style="{StaticResource FlatButton}" Padding="8,3" Command="{x:Bind ViewModel.RefreshModelsCommand}" ToolTipService.ToolTip="Refrescar modelos">
+                        <FontIcon Glyph="&#xE72C;" FontSize="13" />
+                    </Button>
+                    <Button x:Name="InspectorReopen" Style="{StaticResource FlatButton}" Padding="8,3" Click="InspectorReopen_Click" Visibility="Collapsed"
+                            ToolTipService.ToolTip="Mostrar el panel (archivos, navegador, servidores…)">
+                        <FontIcon Glyph="&#xE76B;" FontSize="13" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+
+            <InfoBar x:Name="Notice" Grid.Row="1" IsOpen="False" IsClosable="True" Margin="16,8,16,0" />
+
+            <!-- Flujo autónomo -->
+            <ScrollViewer x:Name="TimelineScroller" Grid.Row="2" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" ViewChanged="TimelineScroller_ViewChanged" SizeChanged="TimelineScroller_SizeChanged">
+                <ItemsControl x:Name="TimelineRepeater" ItemsSource="{x:Bind ViewModel.Timeline}" ItemTemplateSelector="{StaticResource TimelineSelector}"
+                              Margin="0,18,0,24" HorizontalAlignment="Center" Width="900" SizeChanged="TimelineRepeater_SizeChanged">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate><StackPanel Spacing="16" /></ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                </ItemsControl>
+            </ScrollViewer>
+
+            <Button x:Name="JumpToBottom" Grid.Row="2" Style="{StaticResource CircleButton}" Width="30" Height="30" CornerRadius="15" FontSize="14"
+                    Background="{StaticResource SolGreen}" Content="↓" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,36,12"
+                    Visibility="Collapsed" Click="JumpToBottom_Click" ToolTipService.ToolTip="Ir al final de la conversación" />
+
+            <!-- Barra de ejecución -->
+            <Grid Grid.Row="3" Margin="28,0,28,8" MaxWidth="920" ColumnSpacing="10" Visibility="{x:Bind views:Ui.Visible(ViewModel.IsRunning), Mode=OneWay}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <ProgressRing Width="18" Height="18" MinWidth="18" MinHeight="18" IsActive="{x:Bind ViewModel.IsRunning, Mode=OneWay}" Foreground="{x:Bind views:Ui.PhaseBrush(ViewModel.Phase), Mode=OneWay}" />
+                <TextBlock Grid.Column="1" Text="{x:Bind ViewModel.ElapsedText, Mode=OneWay}" Style="{StaticResource MonoText}" Foreground="{StaticResource SolYellow}" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="2" Text="{x:Bind ViewModel.ActivityText, Mode=OneWay}" Style="{StaticResource MonoText}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+            </Grid>
+
+            <!-- Cola de prompts: se envían al terminar la ejecución o al pulsar «Enviar ahora» -->
+            <ItemsControl Grid.Row="4" Margin="28,0,28,8" MaxWidth="920" VerticalAlignment="Bottom" ItemsSource="{x:Bind ViewModel.Queue}"
+                          Visibility="{x:Bind views:Ui.VisibleIfAny(ViewModel.Queue.Count), Mode=OneWay}">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate><StackPanel Spacing="8" /></ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:QueuedPrompt">
+                        <StackPanel HorizontalAlignment="Right" MaxWidth="560" Spacing="2">
+                            <Border Background="{ThemeResource SolCard}" BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1" CornerRadius="12" Padding="14,9">
+                                <StackPanel Spacing="6">
+                                    <ItemsControl ItemsSource="{x:Bind Thumbs}" Visibility="{x:Bind views:Ui.Visible(HasImages)}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="6" /></ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:ImageRef">
+                                                <Border CornerRadius="6"><Image Source="{x:Bind Thumb}" Height="56" MaxWidth="100" Stretch="Uniform" /></Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <TextBlock Text="{x:Bind Text}" TextWrapping="Wrap" FontSize="13.5" LineHeight="20" Foreground="{ThemeResource SolTextStrong}" MaxLines="4" TextTrimming="CharacterEllipsis"
+                                               Visibility="{x:Bind views:Ui.Visible(HasText)}" />
+                                    <TextBlock Text="{x:Bind FilesText}" Style="{StaticResource MonoText}" FontSize="11" Foreground="{StaticResource SolCyan}" TextWrapping="Wrap"
+                                               Visibility="{x:Bind views:Ui.Visible(HasFiles)}" />
+                                </StackPanel>
+                            </Border>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="2">
+                                <TextBlock Text="{x:Bind StatusText, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="11" Foreground="{ThemeResource SolTextMuted}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                <Button Style="{StaticResource GhostButton}" Content="Quitar" Padding="6,1" FontSize="12" Foreground="{ThemeResource SolTextMuted}" Tag="{x:Bind}" Click="RemoveQueued_Click"
+                                        Visibility="{x:Bind views:Ui.Visible(CanDeliver), Mode=OneWay}" />
+                                <Button Style="{StaticResource GhostButton}" Content="Enviar ahora" Padding="6,1" FontSize="12" Foreground="{ThemeResource SolText}" Tag="{x:Bind}" Click="DeliverQueued_Click"
+                                        Visibility="{x:Bind views:Ui.Visible(CanDeliver), Mode=OneWay}" ToolTipService.ToolTip="Entregar ya al agente: lo leerá al terminar el paso actual" />
+                            </StackPanel>
+                        </StackPanel>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <!-- Composer -->
+            <Border Grid.Row="5" Style="{StaticResource CardBorder}" Margin="28,0,28,16" MaxWidth="920" Padding="12,10,12,8">
+                <StackPanel Spacing="8">
+                    <!-- Dictado en curso: lo que se va reconociendo -->
+                    <Grid x:Name="DictationBar" ColumnSpacing="8" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Ellipse Width="8" Height="8" Fill="{StaticResource SolRed}" VerticalAlignment="Center" />
+                        <TextBlock x:Name="DictationText" Grid.Column="1" Text="Escuchando… habla y lo escribo en el mensaje." Style="{StaticResource MonoText}" FontSize="11.5"
+                                   Foreground="{ThemeResource SolTextMuted}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                    </Grid>
+                    <ItemsControl ItemsSource="{x:Bind ViewModel.Attachments}" Visibility="{x:Bind views:Ui.VisibleIfAny(ViewModel.Attachments.Count), Mode=OneWay}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="6" /></ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:AttachmentChip">
+                                <Grid VerticalAlignment="Bottom">
+                                    <Border Background="{StaticResource SolCyanSoft}" BorderBrush="{StaticResource SolCyan}" BorderThickness="1" CornerRadius="3" Padding="7,1,2,1" ToolTipService.ToolTip="{x:Bind Path}"
+                                            Visibility="{x:Bind views:Ui.Visible(IsFile)}">
+                                        <StackPanel Orientation="Horizontal" Spacing="2">
+                                            <TextBlock Text="{x:Bind Label}" Style="{StaticResource MonoText}" FontSize="11.5" Foreground="{StaticResource SolCyan}" VerticalAlignment="Center" />
+                                            <Button Style="{StaticResource GhostButton}" Content="×" Padding="4,0" FontSize="12" Foreground="{StaticResource SolCyan}" Tag="{x:Bind}" Click="RemoveAttachment_Click" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Grid Visibility="{x:Bind views:Ui.Visible(IsImage)}" ToolTipService.ToolTip="Imagen adjunta: el agente la analizará">
+                                        <Border CornerRadius="6" BorderBrush="{StaticResource SolCyan}" BorderThickness="1">
+                                            <Image Source="{x:Bind Thumb}" Height="64" MaxWidth="120" Stretch="Uniform" />
+                                        </Border>
+                                        <Button Content="×" Padding="5,0,5,1" FontSize="11" MinWidth="0" MinHeight="0" CornerRadius="9" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,3,3,0"
+                                                Background="#CC002B36" Foreground="#FDF6E3" BorderThickness="0" Tag="{x:Bind}" Click="RemoveAttachment_Click" AutomationProperties.Name="Quitar imagen" />
+                                    </Grid>
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Button Style="{StaticResource CircleButton}" Width="28" Height="28" CornerRadius="14" Background="Transparent" BorderThickness="1" BorderBrush="{ThemeResource SolLineStrong}"
+                                Foreground="{ThemeResource SolText}" Content="+" VerticalAlignment="Bottom" Margin="0,0,0,3" Command="{x:Bind ViewModel.AttachFilesCommand}" ToolTipService.ToolTip="Adjuntar archivos (@archivo)" />
+                        <TextBox x:Name="PromptBox" Grid.Column="1" AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="220" MinHeight="36" BorderThickness="0" Background="Transparent"
+                                 PlaceholderText="Pide al agente crear, ejecutar o analizar…  (Ctrl+Enter envía · Ctrl+V pega imágenes · Esc detiene)" FontSize="13.5"
+                                 Text="{x:Bind ViewModel.PromptText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PreviewKeyDown="PromptBox_PreviewKeyDown" Paste="PromptBox_Paste" />
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Bottom">
+                            <!-- Dictado por micrófono: rojo mientras escucha -->
+                            <Button x:Name="MicButton" Style="{StaticResource CircleButton}" Background="Transparent" BorderThickness="1" BorderBrush="{ThemeResource SolLineStrong}"
+                                    Click="MicButton_Click" ToolTipService.ToolTip="Dictar con el micrófono" AutomationProperties.Name="Dictar con el micrófono">
+                                <FontIcon x:Name="MicIcon" Glyph="&#xE720;" FontSize="14" Foreground="{ThemeResource SolText}" />
+                            </Button>
+                            <Button Style="{StaticResource CircleButton}" Background="{StaticResource SolBlue}" Content="↑" AutomationProperties.Name="Enviar" Command="{x:Bind ViewModel.SendCommand}"
+                                    ToolTipService.ToolTip="{x:Bind views:Ui.SendTip(ViewModel.IsRunning), Mode=OneWay}" />
+                            <Button Style="{StaticResource CircleButton}" Background="{StaticResource SolRed}" Content="■" FontSize="12" AutomationProperties.Name="Detener" Command="{x:Bind ViewModel.StopCommand}"
+                                    Visibility="{x:Bind views:Ui.Visible(ViewModel.IsRunning), Mode=OneWay}" ToolTipService.ToolTip="Detener (Esc)" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Rectangle Height="1" Fill="{ThemeResource SolLine}" />
+
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2*" MinWidth="140" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="1.6*" MinWidth="150" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ComboBox Style="{StaticResource CompactCombo}" HorizontalAlignment="Stretch" ItemsSource="{x:Bind ViewModel.Models}" PlaceholderText="{x:Bind ViewModel.ModelStatus, Mode=OneWay}"
+                                  SelectedItem="{x:Bind ViewModel.SelectedModel, Mode=TwoWay, Converter={StaticResource PassThrough}}" ToolTipService.ToolTip="{x:Bind ViewModel.ModelStatus, Mode=OneWay}" />
+                        <Grid Grid.Column="1" ColumnSpacing="0">
+                            <views:BrainIcon Width="14" Height="14" Margin="10,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" Stroke="{StaticResource SolViolet}" Spark="{StaticResource SolCyan}" IsHitTestVisible="False" Canvas.ZIndex="1" />
+                            <ComboBox Style="{StaticResource CompactCombo}" Padding="30,3,0,4" MinWidth="168" ItemsSource="{x:Bind ViewModel.ReasoningOptions}"
+                                      SelectedIndex="{x:Bind ViewModel.ReasoningIndex, Mode=TwoWay}" ToolTipService.ToolTip="Profundidad de razonamiento" />
+                        </Grid>
+                        <ComboBox Grid.Column="2" Style="{StaticResource CompactCombo}" HorizontalAlignment="Stretch" ItemsSource="{x:Bind ViewModel.AutonomyOptions}"
+                                  SelectedIndex="{x:Bind ViewModel.AutonomyIndex, Mode=TwoWay}" ToolTipService.ToolTip="Nivel de autonomía del agente" />
+                        <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                            <!-- Lectura automática: lee en voz alta cada mensaje del agente al terminar, en cola -->
+                            <Button Style="{StaticResource GhostButton}" Width="30" Height="28" Padding="0" CornerRadius="5" Command="{x:Bind ViewModel.ToggleAutoSpeakCommand}"
+                                    Background="{x:Bind views:Ui.AutoSpeakBackground(ViewModel.AutoSpeak), Mode=OneWay}"
+                                    ToolTipService.ToolTip="{x:Bind ViewModel.AutoSpeakTip, Mode=OneWay}" AutomationProperties.Name="Lectura automática">
+                                <FontIcon Glyph="{x:Bind views:Ui.AutoSpeakGlyph(ViewModel.AutoSpeak), Mode=OneWay}" FontSize="13"
+                                          Foreground="{x:Bind views:Ui.AutoSpeakBrush(ViewModel.AutoSpeak), Mode=OneWay}" />
+                            </Button>
+                            <TextBlock Text="{x:Bind ViewModel.TokensPerSecondText, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="11.5" Foreground="{ThemeResource SolTextMuted}" VerticalAlignment="Center" />
+                            <TextBlock Text="{x:Bind views:Ui.ReadyText(ViewModel.IsRunning), Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="11.5" Foreground="{ThemeResource SolTextMuted}" VerticalAlignment="Center" />
+                            <Grid Width="16" Height="16" VerticalAlignment="Center">
+                                <Ellipse Stroke="{StaticResource SolGreen}" StrokeThickness="2" Visibility="{x:Bind views:Ui.Collapsed(ViewModel.IsRunning), Mode=OneWay}" />
+                                <ProgressRing Width="16" Height="16" MinWidth="16" MinHeight="16" IsActive="{x:Bind ViewModel.IsRunning, Mode=OneWay}" Foreground="{StaticResource SolYellow}" />
+                            </Grid>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <Border x:Name="InspectorSplitter" Grid.Column="3" Width="5" Background="{ThemeResource SolPanel}" BorderBrush="{ThemeResource SolLine}" BorderThickness="1,0,0,0"
+                ManipulationMode="TranslateX" ManipulationDelta="InspectorSplitter_ManipulationDelta" />
+
+        <!-- ============================ PANEL DERECHO ============================ -->
+        <Grid Grid.Column="4" Background="{ThemeResource SolPanel}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <!-- Barra de iconos del panel (como en Claude Code). Índices: 0 Cambios · 1 MCP · 2 Plan · 3 Navegador · 4 Archivos · 5 Servidores -->
+            <Grid Padding="6,5,6,5" BorderBrush="{ThemeResource SolLine}" BorderThickness="0,0,0,1" ColumnSpacing="2">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel x:Name="InspectorTabs" Orientation="Horizontal" Spacing="2">
+                    <Button x:Name="TabFiles" Tag="4" Click="InspectorTab_Click" Style="{StaticResource GhostButton}" Width="34" Height="30" Padding="0" CornerRadius="5"
+                            ToolTipService.ToolTip="Archivos del proyecto" AutomationProperties.Name="Archivos">
+                        <FontIcon Glyph="&#xE8B7;" FontSize="14" />
+                    </Button>
+                    <Button x:Name="TabBrowser" Tag="3" Click="InspectorTab_Click" Style="{StaticResource GhostButton}" Width="34" Height="30" Padding="0" CornerRadius="5"
+                            ToolTipService.ToolTip="Navegador" AutomationProperties.Name="Navegador">
+                        <FontIcon Glyph="&#xE774;" FontSize="14" />
+                    </Button>
+                    <Button x:Name="TabServers" Tag="5" Click="InspectorTab_Click" Style="{StaticResource GhostButton}" Width="34" Height="30" Padding="0" CornerRadius="5"
+                            ToolTipService.ToolTip="Servidores de desarrollo" AutomationProperties.Name="Servidores">
+                        <FontIcon Glyph="&#xE756;" FontSize="14" />
+                    </Button>
+                    <Button x:Name="TabPlan" Tag="2" Click="InspectorTab_Click" Style="{StaticResource GhostButton}" Width="34" Height="30" Padding="0" CornerRadius="5"
+                            ToolTipService.ToolTip="Plan por fases" AutomationProperties.Name="Plan">
+                        <FontIcon Glyph="&#xE8FD;" FontSize="14" />
+                    </Button>
+                    <Button x:Name="TabMcp" Tag="1" Click="InspectorTab_Click" Style="{StaticResource GhostButton}" Width="34" Height="30" Padding="0" CornerRadius="5"
+                            ToolTipService.ToolTip="Herramientas MCP" AutomationProperties.Name="Herramientas MCP">
+                        <FontIcon Glyph="&#xE712;" FontSize="14" />
+                    </Button>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="1" VerticalAlignment="Center">
+                    <Button Style="{StaticResource GhostButton}" Width="30" Height="30" Padding="0" Click="InspectorRefresh_Click" ToolTipService.ToolTip="Actualizar">
+                        <FontIcon Glyph="&#xE72C;" FontSize="12" />
+                    </Button>
+                    <Button x:Name="InspectorExpand" Style="{StaticResource GhostButton}" Width="30" Height="30" Padding="0" Click="InspectorExpand_Click" ToolTipService.ToolTip="Ampliar panel">
+                        <FontIcon x:Name="InspectorExpandIcon" Glyph="&#xE740;" FontSize="12" />
+                    </Button>
+                    <Button Style="{StaticResource GhostButton}" Width="30" Height="30" Padding="0" Click="InspectorCollapse_Click" ToolTipService.ToolTip="Plegar panel">
+                        <FontIcon Glyph="&#xE76C;" FontSize="12" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+
+            <!-- NAVEGADOR -->
+            <Grid x:Name="BrowserPanel" Grid.Row="1" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid Padding="6,6" ColumnSpacing="2" BorderBrush="{ThemeResource SolLine}" BorderThickness="0,0,0,1">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Button x:Name="BrowserBack" Style="{StaticResource GhostButton}" Width="28" Height="28" Padding="0" Click="BrowserBack_Click" ToolTipService.ToolTip="Atrás" IsEnabled="False">
+                        <FontIcon Glyph="&#xE72B;" FontSize="12" />
+                    </Button>
+                    <Button x:Name="BrowserForward" Grid.Column="1" Style="{StaticResource GhostButton}" Width="28" Height="28" Padding="0" Click="BrowserForward_Click" ToolTipService.ToolTip="Adelante" IsEnabled="False">
+                        <FontIcon Glyph="&#xE72A;" FontSize="12" />
+                    </Button>
+                    <Button Grid.Column="2" Style="{StaticResource GhostButton}" Width="28" Height="28" Padding="0" Click="BrowserReload_Click" ToolTipService.ToolTip="Recargar">
+                        <FontIcon Glyph="&#xE72C;" FontSize="12" />
+                    </Button>
+                    <TextBox x:Name="BrowserAddress" Grid.Column="3" Margin="4,0" MinHeight="28" Height="28" Padding="10,3" FontSize="12" CornerRadius="14"
+                             PlaceholderText="localhost:8000 o una URL" KeyDown="BrowserAddress_KeyDown" IsSpellCheckEnabled="False" />
+                    <Button Grid.Column="4" Style="{StaticResource GhostButton}" Width="28" Height="28" Padding="0" Click="BrowserExternal_Click" ToolTipService.ToolTip="Abrir en el navegador del sistema">
+                        <FontIcon Glyph="&#xE8A7;" FontSize="12" />
+                    </Button>
+                </Grid>
+                <Grid Grid.Row="1">
+                    <StackPanel x:Name="BrowserEmpty" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="8" Padding="24" MaxWidth="300">
+                        <FontIcon Glyph="&#xE774;" FontSize="34" Foreground="{ThemeResource SolTextMuted}" />
+                        <TextBlock Text="Navegador integrado" HorizontalAlignment="Center" FontWeight="SemiBold" Foreground="{ThemeResource SolTextStrong}" />
+                        <TextBlock Text="Escribe una dirección arriba. Cuando el agente levante un servidor con server_start, su página se abrirá aquí sola." TextWrapping="Wrap" TextAlignment="Center" FontSize="12" Foreground="{ThemeResource SolTextMuted}" />
+                    </StackPanel>
+                    <WebView2 x:Name="Browser" Visibility="Collapsed" />
+                </Grid>
+            </Grid>
+
+            <!-- ARCHIVOS -->
+            <Grid x:Name="FilesPanel" Grid.Row="1" Visibility="Collapsed" RowSpacing="0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition x:Name="FilePreviewRow" Height="0" />
+                </Grid.RowDefinitions>
+                <Grid Padding="8,6" ColumnSpacing="4" BorderBrush="{ThemeResource SolLine}" BorderThickness="0,0,0,1">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="FileFilter" MinHeight="28" Height="28" Padding="10,3" FontSize="12" CornerRadius="14" PlaceholderText="Filtrar archivos…"
+                             TextChanged="FileFilter_TextChanged" IsSpellCheckEnabled="False" />
+                    <Button Grid.Column="1" Style="{StaticResource GhostButton}" Width="28" Height="28" Padding="0" Click="FilesReveal_Click" ToolTipService.ToolTip="Abrir la carpeta en el Explorador">
+                        <FontIcon Glyph="&#xE838;" FontSize="12" />
+                    </Button>
+                </Grid>
+                <TextBlock x:Name="FilesEmpty" Grid.Row="1" Margin="16" Text="Abre un proyecto para ver sus archivos." TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource SolTextMuted}" Visibility="Collapsed" />
+                <TreeView x:Name="FileTree" Grid.Row="1" Padding="2,4" SelectionMode="Single" CanDragItems="False" AllowDrop="False"
+                          Expanding="FileTree_Expanding" ItemInvoked="FileTree_ItemInvoked">
+                    <TreeView.ItemTemplate>
+                        <DataTemplate x:DataType="vm:FileEntry">
+                            <TreeViewItem ItemsSource="{x:Bind Children}" HasUnrealizedChildren="{x:Bind HasUnrealizedChildren, Mode=OneWay}"
+                                          IsExpanded="{x:Bind IsExpanded, Mode=TwoWay}" Padding="0" MinHeight="28">
+                                <Grid ColumnSpacing="7" ToolTipService.ToolTip="{x:Bind FullPath}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid Width="22" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                        <FontIcon Glyph="{x:Bind IconGlyph, Mode=OneWay}" FontSize="13" Foreground="{x:Bind IconBrush}" Visibility="{x:Bind views:Ui.Visible(HasIconGlyph)}" />
+                                        <TextBlock Text="{x:Bind IconLabel}" FontFamily="{StaticResource MonoFont}" FontWeight="Bold" FontSize="9.5" Foreground="{x:Bind IconBrush}"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="{x:Bind views:Ui.Visible(HasIconLabel)}" />
+                                    </Grid>
+                                    <!-- Color normal del tema (sigue el cambio de tema en vivo) o, si el archivo tiene cambios Git, el color de su marca -->
+                                    <TextBlock Grid.Column="1" Text="{x:Bind Name}" FontSize="12.5" Foreground="{ThemeResource SolTextStrong}" Opacity="{x:Bind Opacity}" TextTrimming="CharacterEllipsis"
+                                               Visibility="{x:Bind views:Ui.Collapsed(HasColoredName), Mode=OneWay}" />
+                                    <TextBlock Grid.Column="1" Text="{x:Bind Name}" FontSize="12.5" Foreground="{x:Bind GitBrush, Mode=OneWay}" Opacity="{x:Bind Opacity}" TextTrimming="CharacterEllipsis"
+                                               Visibility="{x:Bind views:Ui.Visible(HasColoredName), Mode=OneWay}" />
+                                    <TextBlock Grid.Column="2" Text="{x:Bind GitBadge, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="10.5" FontWeight="SemiBold"
+                                               Foreground="{x:Bind GitBrush, Mode=OneWay}" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                </Grid>
+                            </TreeViewItem>
+                        </DataTemplate>
+                    </TreeView.ItemTemplate>
+                </TreeView>
+                <ListView x:Name="FileSearchResults" Grid.Row="1" Visibility="Collapsed" SelectionMode="Single" IsItemClickEnabled="True" ItemClick="FileSearchResults_ItemClick" Padding="0,4">
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="vm:FileEntry">
+                            <StackPanel Spacing="0" Padding="0,3">
+                                <TextBlock Text="{x:Bind Name}" FontSize="12.5" Foreground="{ThemeResource SolTextStrong}" />
+                                <TextBlock Text="{x:Bind RelativePath}" Style="{StaticResource MonoText}" FontSize="10" Foreground="{ThemeResource SolTextMuted}" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+                <Grid x:Name="FilePreviewHeader" Grid.Row="2" Padding="8,5" ColumnSpacing="2" Background="{ThemeResource SolInset}" BorderBrush="{ThemeResource SolLine}" BorderThickness="0,1,0,1" Visibility="Collapsed">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="FilePreviewTitle" Style="{StaticResource MonoText}" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource SolTextStrong}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                    <Button Grid.Column="1" Style="{StaticResource GhostButton}" Width="26" Height="26" Padding="0" Click="FileAttach_Click" ToolTipService.ToolTip="Adjuntar al prompt (@archivo)">
+                        <FontIcon Glyph="&#xE723;" FontSize="11" />
+                    </Button>
+                    <Button Grid.Column="2" Style="{StaticResource GhostButton}" Width="26" Height="26" Padding="0" Click="FileCopyPath_Click" ToolTipService.ToolTip="Copiar ruta">
+                        <FontIcon Glyph="&#xE8C8;" FontSize="11" />
+                    </Button>
+                    <Button Grid.Column="3" Style="{StaticResource GhostButton}" Width="26" Height="26" Padding="0" Click="FileOpen_Click" ToolTipService.ToolTip="Abrir con la aplicación predeterminada">
+                        <FontIcon Glyph="&#xE8E5;" FontSize="11" />
+                    </Button>
+                    <Button Grid.Column="4" Style="{StaticResource GhostButton}" Width="26" Height="26" Padding="0" Click="FilePreviewClose_Click" ToolTipService.ToolTip="Cerrar vista previa">
+                        <FontIcon Glyph="&#xE711;" FontSize="10" />
+                    </Button>
+                </Grid>
+                <!-- Vista previa tipo editor: números de línea + código coloreado (solo lectura, seleccionable) -->
+                <ScrollViewer x:Name="FilePreviewScroll" Grid.Row="3" Background="{ThemeResource SolInset}" HorizontalScrollMode="Auto" HorizontalScrollBarVisibility="Auto"
+                              VerticalScrollMode="Auto" VerticalScrollBarVisibility="Auto">
+                    <Grid Padding="0,8,16,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="FilePreviewLines" FontFamily="{StaticResource MonoFont}" FontSize="12" LineHeight="18" LineStackingStrategy="BlockLineHeight"
+                                   Foreground="{ThemeResource SolTextMuted}" TextAlignment="Right" Padding="10,0,12,0" MinWidth="40" />
+                        <RichTextBlock x:Name="FilePreviewCode" Grid.Column="1" FontFamily="{StaticResource MonoFont}" FontSize="12" LineHeight="18" LineStackingStrategy="BlockLineHeight"
+                                       Foreground="{ThemeResource SolTextStrong}" IsTextSelectionEnabled="True" TextWrapping="NoWrap" />
+                    </Grid>
+                </ScrollViewer>
+            </Grid>
+
+            <!-- SERVIDORES -->
+            <Grid x:Name="ServersPanel" Grid.Row="1" Padding="10,10" RowSpacing="8" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <TextBlock Text="SERVIDORES DE DESARROLLO" Style="{StaticResource SectionLabel}" />
+                <TextBlock Grid.Row="1" Text="No hay servidores activos. El agente los inicia con server_start (php -S, npm run dev, MySQL…) y se cierran al salir de Nexora."
+                           TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource SolTextMuted}" Visibility="{x:Bind views:Ui.VisibleIfNone(ViewModel.DevServers.Count), Mode=OneWay}" />
+                <ItemsControl Grid.Row="2" ItemsSource="{x:Bind ViewModel.DevServers}">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate><StackPanel Spacing="6" /></ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:DevServerItem">
+                            <Border Background="{ThemeResource SolInset}" BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1" CornerRadius="6" Padding="10,7">
+                                <Grid ColumnSpacing="2" RowSpacing="2">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Spacing="1">
+                                        <TextBlock Style="{StaticResource MonoText}" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource SolGreen}" Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Style="{StaticResource MonoText}" FontSize="10.5" Foreground="{ThemeResource SolTextMuted}" Text="{x:Bind Command}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Command}" />
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Style="{StaticResource GhostButton}" Width="26" Height="26" Padding="0" Tag="{x:Bind}" Click="ServerBrowse_Click"
+                                            ToolTipService.ToolTip="Abrir en el navegador integrado" Visibility="{x:Bind views:Ui.Visible(HasUrl)}">
+                                        <FontIcon Glyph="&#xE774;" FontSize="11" />
+                                    </Button>
+                                    <Button Grid.Column="2" Style="{StaticResource GhostButton}" Width="26" Height="26" Padding="0" Tag="{x:Bind}" Click="ServerLogs_Click" ToolTipService.ToolTip="Ver log">
+                                        <FontIcon Glyph="&#xE9F9;" FontSize="11" />
+                                    </Button>
+                                    <Button Grid.Column="3" Style="{StaticResource GhostButton}" Width="26" Height="26" Padding="0" Tag="{x:Bind}" Click="ServerStop_Click" ToolTipService.ToolTip="Detener" Foreground="{StaticResource SolRed}">
+                                        <FontIcon Glyph="&#xE71A;" FontSize="11" />
+                                    </Button>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <Grid Grid.Row="3" RowSpacing="4" Visibility="{x:Bind views:Ui.VisibleIfText(ViewModel.ServerLogTitle), Mode=OneWay}">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="{x:Bind ViewModel.ServerLogTitle, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="10.5" Foreground="{ThemeResource SolTextMuted}" TextTrimming="CharacterEllipsis" />
+                    <TextBox Grid.Row="1" Text="{x:Bind ViewModel.ServerLog, Mode=OneWay}" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap" FontFamily="{StaticResource MonoFont}" FontSize="11"
+                             Background="{ThemeResource SolInset}" BorderThickness="1" BorderBrush="{ThemeResource SolLineStrong}" Padding="8,6"
+                             ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                </Grid>
+            </Grid>
+
+            <!-- CAMBIOS -->
+            <Grid x:Name="ChangesPanel" Grid.Row="1" Padding="8,8" RowSpacing="5">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid ColumnSpacing="6">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="{x:Bind ViewModel.Branch, Mode=OneWay, TargetNullValue='Sin rama'}" Style="{StaticResource MonoText}" FontWeight="SemiBold" Foreground="{ThemeResource SolTextBright}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                    <TextBlock HorizontalAlignment="Right" Style="{StaticResource MonoText}" Visibility="{x:Bind views:Ui.Visible(ViewModel.IsGitRepo), Mode=OneWay}">
+                        <Run Text="{x:Bind views:Ui.Plus(ViewModel.GitAdded), Mode=OneWay}" Foreground="{StaticResource SolGreen}" />
+                        <Run Text="/" Foreground="{ThemeResource SolTextMuted}" />
+                        <Run Text="{x:Bind views:Ui.Minus(ViewModel.GitRemoved), Mode=OneWay}" Foreground="{StaticResource SolRed}" />
+                    </TextBlock>
+                </Grid>
+                <Grid Grid.Row="1" ColumnSpacing="5" ToolTipService.ToolTip="{x:Bind ViewModel.GitWorkspacePath, Mode=OneWay}">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="{x:Bind ViewModel.GitWorkspacePath, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="9.5" Foreground="{ThemeResource SolTextMuted}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="{x:Bind ViewModel.GitRefreshText, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="9.5" Foreground="{StaticResource SolGreen}" VerticalAlignment="Center" />
+                </Grid>
+                <Grid Grid.Row="2" ColumnSpacing="5" Visibility="{x:Bind views:Ui.Visible(ViewModel.IsGitRepo), Mode=OneWay}">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBox PlaceholderText="Mensaje de commit…" MinHeight="30" Height="30" Padding="7,2" FontSize="11.5"
+                             Text="{x:Bind ViewModel.CommitMessage, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <Button Grid.Column="1" Style="{StaticResource FlatButton}" Padding="8,2" MinHeight="30" Content="Confirmar" Command="{x:Bind ViewModel.CommitCommand}"
+                            ToolTipService.ToolTip="Crear un commit con los cambios preparados." />
+                </Grid>
+                <TextBlock Grid.Row="3" Text="{x:Bind ViewModel.GitMessage, Mode=OneWay}" TextWrapping="Wrap" FontSize="11" Foreground="{ThemeResource SolTextMuted}"
+                           Visibility="{x:Bind views:Ui.VisibleIfText(ViewModel.GitMessage), Mode=OneWay}" />
+                <Grid Grid.Row="4" RowSpacing="5">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="2*" MaxHeight="280" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" Visibility="{x:Bind views:Ui.Visible(ViewModel.IsGitRepo), Mode=OneWay}">
+                        <StackPanel Spacing="3">
+                            <Grid Visibility="{x:Bind views:Ui.VisibleIfAny(ViewModel.UnstagedFiles.Count), Mode=OneWay}">
+                                <TextBlock Text="{x:Bind ViewModel.UnstagedHeader, Mode=OneWay}" Style="{StaticResource SectionLabel}" FontSize="10" VerticalAlignment="Center" />
+                                <Button HorizontalAlignment="Right" Style="{StaticResource GhostButton}" Padding="4,0" Command="{x:Bind ViewModel.StageAllCommand}">
+                                    <TextBlock Text="+ Preparar" Style="{StaticResource MonoText}" FontSize="10" Foreground="{StaticResource SolCyan}" />
+                                </Button>
+                            </Grid>
+                            <ItemsRepeater ItemsSource="{x:Bind ViewModel.UnstagedFiles}" ItemTemplate="{StaticResource GitFileTemplate}">
+                                <ItemsRepeater.Layout><StackLayout Spacing="3" /></ItemsRepeater.Layout>
+                            </ItemsRepeater>
+                            <TextBlock Text="{x:Bind ViewModel.StagedHeader, Mode=OneWay}" Style="{StaticResource SectionLabel}" FontSize="10" Margin="0,3,0,0"
+                                       Visibility="{x:Bind views:Ui.VisibleIfAny(ViewModel.StagedFiles.Count), Mode=OneWay}" />
+                            <ItemsRepeater ItemsSource="{x:Bind ViewModel.StagedFiles}" ItemTemplate="{StaticResource GitFileTemplate}">
+                                <ItemsRepeater.Layout><StackLayout Spacing="3" /></ItemsRepeater.Layout>
+                            </ItemsRepeater>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <Border Grid.Row="1" Background="{ThemeResource SolInset}" BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1" CornerRadius="5"
+                            Visibility="{x:Bind views:Ui.Visible(ViewModel.HasDiff), Mode=OneWay}">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Grid Padding="7,4" ColumnSpacing="4" BorderBrush="{ThemeResource SolLine}" BorderThickness="0,0,0,1">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{x:Bind ViewModel.DiffTitle, Mode=OneWay, TargetNullValue=''}" Style="{StaticResource MonoText}" FontWeight="SemiBold" Foreground="{ThemeResource SolTextStrong}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                <Button Grid.Column="1" Style="{StaticResource FlatButton}" Padding="5,1" MinHeight="22" BorderBrush="{StaticResource SolGreen}" Foreground="{StaticResource SolGreen}"
+                                        Content="{x:Bind ViewModel.AcceptLabel, Mode=OneWay}" FontSize="10" Command="{x:Bind ViewModel.AcceptFileCommand}"
+                                        Visibility="{x:Bind views:Ui.Visible(ViewModel.HasSelectedGitFile), Mode=OneWay}" />
+                                <Button Grid.Column="2" Style="{StaticResource FlatButton}" Padding="5,1" MinHeight="22" BorderBrush="{StaticResource SolRed}" Foreground="{StaticResource SolRed}"
+                                        Content="↺" FontSize="10" Command="{x:Bind ViewModel.RevertFileCommand}" ToolTipService.ToolTip="Revertir archivo"
+                                        Visibility="{x:Bind views:Ui.Visible(ViewModel.HasSelectedGitFile), Mode=OneWay}" />
+                            </Grid>
+                            <ScrollViewer Grid.Row="1" HorizontalScrollMode="Auto" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                                <ItemsRepeater ItemsSource="{x:Bind ViewModel.DiffLines}" Margin="0,4">
+                                    <ItemsRepeater.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:DiffLine">
+                                            <Border Background="{x:Bind views:Ui.DiffBackground(Kind)}" Padding="10,0">
+                                                <TextBlock Text="{x:Bind Text}" FontFamily="{StaticResource MonoFont}" FontSize="11.5" Foreground="{x:Bind views:Ui.DiffForeground(Kind)}" TextWrapping="NoWrap" />
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsRepeater.ItemTemplate>
+                                </ItemsRepeater>
+                            </ScrollViewer>
+                        </Grid>
+                    </Border>
+                </Grid>
+            </Grid>
+
+            <!-- HERRAMIENTAS MCP -->
+            <Grid x:Name="ToolsPanel" Grid.Row="1" Padding="12,10" RowSpacing="8" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <TextBlock Text="{x:Bind ViewModel.ToolSummary, Mode=OneWay}" Style="{StaticResource MonoText}" FontSize="11" TextWrapping="Wrap" />
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                    <ItemsControl ItemsSource="{x:Bind ViewModel.ToolInventory}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate><StackPanel Spacing="6" /></ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:ToolInventoryItem">
+                                <Border Background="{ThemeResource SolInset}" BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1" CornerRadius="4" Padding="10,7">
+                                    <StackPanel Spacing="2">
+                                        <TextBlock Text="{x:Bind Group}" Style="{StaticResource MonoText}" FontSize="10" Foreground="{StaticResource SolCyan}" />
+                                        <TextBlock Text="{x:Bind Name}" Style="{StaticResource MonoText}" FontWeight="SemiBold" Foreground="{ThemeResource SolTextStrong}" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Text="{x:Bind Description}" FontSize="11.5" TextWrapping="Wrap" MaxLines="3" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource SolTextMuted}" />
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+                <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="6">
+                    <Button Style="{StaticResource FlatButton}" Content="+ Servidor MCP" Command="{x:Bind ViewModel.AddMcpServerCommand}" />
+                    <Button Style="{StaticResource FlatButton}" Content="Editar mcp.json" Click="EditMcpJson_Click" />
+                </StackPanel>
+            </Grid>
+
+            <!-- PLAN -->
+            <Grid x:Name="PlanPanel" Grid.Row="1" Padding="12,10" RowSpacing="8" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Grid ColumnSpacing="6">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox PlaceholderText="Nueva fase…" FontSize="12.5" Text="{x:Bind ViewModel.NewPlanText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" KeyDown="PlanBox_KeyDown" />
+                    <Button Grid.Column="1" Style="{StaticResource FlatButton}" Content="+" Command="{x:Bind ViewModel.AddPlanItemCommand}" />
+                </Grid>
+                <TextBlock Grid.Row="1" Text="{x:Bind ViewModel.PlanSummary, Mode=OneWay}" Style="{StaticResource SectionLabel}" />
+                <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+                    <ItemsControl ItemsSource="{x:Bind ViewModel.PlanItems}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate><StackPanel Spacing="4" /></ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:PlanItemViewModel">
+                                <Border Background="{ThemeResource SolInset}" BorderBrush="{ThemeResource SolLineStrong}" BorderThickness="1" CornerRadius="4" Padding="8,2,4,2">
+                                    <Grid ColumnSpacing="4">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <CheckBox IsChecked="{x:Bind IsDone, Mode=TwoWay}" MinWidth="0">
+                                            <TextBlock Text="{x:Bind Text}" TextWrapping="Wrap" FontSize="12.5" />
+                                        </CheckBox>
+                                        <Button Grid.Column="1" Style="{StaticResource GhostButton}" Content="✕" FontSize="11" Foreground="{ThemeResource SolTextMuted}" Tag="{x:Bind}" Click="PlanDelete_Click" VerticalAlignment="Center" />
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+                <Button Grid.Row="3" Style="{StaticResource FlatButton}" Content="Limpiar completadas" Command="{x:Bind ViewModel.ClearCompletedPlanCommand}" />
+            </Grid>
+        </Grid>
+    </Grid>
+</Page>
+
+
+
+
+
+
+
+
+
+
+
+
