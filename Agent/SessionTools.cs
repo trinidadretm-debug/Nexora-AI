@@ -16,7 +16,7 @@ public sealed class SessionTools(Func<string, IReadOnlyList<string>, Cancellatio
         // Un subagente resuelve una tarea acotada y no habla con el usuario.
         if (state.SubagentDepth == 0)
         {
-            yield return ToolHelpers.Definition("todo_write", "Tarjeta de tareas que ve el usuario: qué vas a hacer y el avance de cada paso. Llámala antes que ninguna otra herramienta (salvo skill_load) y cada vez que cambies de paso, siempre con la lista completa y un solo paso in_progress. Para las fases de un proyecto nuevo usa plan_add.",
+            yield return ToolHelpers.Definition("todo_write", "Tarjeta de tareas que ve el usuario: qué vas a hacer y el avance de cada paso. Llámala antes que ninguna otra herramienta (salvo skill_load) y cada vez que cambies de paso, siempre con la lista completa y un solo paso in_progress. Hazlos en el orden de la lista, sin dejar ninguno atrás; un paso está completed solo si lo has comprobado. Para las fases de un proyecto nuevo usa plan_add.",
                 new
                 {
                     type = "object",

@@ -21,7 +21,7 @@ internal static class ContextCompactor
         Math.Min(message.Content.Length, 16_000) + (message.ToolCalls?.Sum(call => call.Function.Arguments.Length + 40) ?? 0);
 
     public static async Task<Result?> CompactIfNeededAsync(ChatCompletionClient chat, TaskConversation task, AppState settings,
-        int? budgetTokens, CancellationToken token, Action? onStart = null)
+        int? budgetTokens, CancellationToken token, Action? onStart = null, bool stageFinished = false)
     {
         List<ConversationMessage> pending;
         int start;
@@ -30,7 +30,8 @@ internal static class ContextCompactor
             start = Math.Min(task.SummarizedCount, task.Messages.Count);
             pending = task.Messages.Skip(start).ToList();
         }
-        var threshold = ThresholdChars(budgetTokens);
+        // Al cerrar una etapa se resume mucho antes: la siguiente empieza con el contexto despejado.
+        var threshold = ThresholdChars(budgetTokens) / (stageFinished ? 4 : 1);
         if (pending.Sum(Size) <= threshold) return null;
 
         // Conservar intactos los mensajes recientes (~40 % del umbral) y resumir el resto.

@@ -9,23 +9,23 @@ using Windows.Storage.Streams;
 namespace NexoraAI.Views;
 
 /// <summary>
-/// Lee en voz alta los mensajes del agente. Motor elegible: voz neuronal de Gemini (realista, usa la clave de Gemini)
-/// o la síntesis de Windows (respaldo, sin Internet). Los textos largos se trocean por frases y la parte siguiente se
+/// Lee en voz alta los mensajes del agente con una voz en línea (Azure, Google Cloud o Gemini) o con las de Windows, que no
+/// necesitan Internet y sirven de respaldo. Una voz en línea que falla descansa un rato: no se reintenta en cada frase. Los textos largos se trocean por frases y la parte siguiente se
 /// prepara mientras suena la actual, para que no haya pausas. Solo suena una lectura a la vez; las demás esperan en cola.
 /// </summary>
 internal static partial class SpeechReader
 {
     private const int ChunkChars = 700;
-    private static readonly SpeechSynthesizer Windows = CreateWindowsSynthesizer();
     private static readonly MediaPlayer Player = new();
     private static readonly LinkedList<(object Owner, string Text)> Pending = new();
     private static readonly Dictionary<string, Task<byte[]>> Prepared = new();
     private static object? _owner;
     private static int _generation;
-    private static bool _warnedFallback;
+    private static readonly OnlineVoiceRest Rest = new();
 
-    /// <summary>Configuración del narrador: motor ("gemini", "google" o "windows"), claves y voces.</summary>
-    public sealed record VoiceSettings(string Engine, string GeminiKey, string GeminiVoice, string GoogleKey, string GoogleVoice);
+    /// <summary>Configuración del narrador: motor ("auto", "azure", "google", "gemini" o "windows"), claves y voces.</summary>
+    public sealed record VoiceSettings(string Engine, string GeminiKey, string GeminiVoice, string GoogleKey, string GoogleVoice,
+        string AzureKey = "", string AzureRegion = "", string AzureVoice = AzureSpeech.DefaultVoice, string WindowsVoice = "");
 
     public static Func<VoiceSettings>? Settings { get; set; }
 
@@ -40,17 +40,25 @@ internal static partial class SpeechReader
         Player.MediaFailed += (_, _) => _ = PlayNextAsync();
     }
 
-    private static SpeechSynthesizer CreateWindowsSynthesizer()
+    /// <summary>Voces en español instaladas en Windows: primero las latinas (Raúl, Sabina…) y luego las de España.</summary>
+    public static IReadOnlyList<(string Name, string Description)> WindowsVoices()
     {
-        var synthesizer = new SpeechSynthesizer();
         try
         {
-            var voice = SpeechSynthesizer.AllVoices.FirstOrDefault(v => v.Language.StartsWith("es", StringComparison.OrdinalIgnoreCase));
-            if (voice is not null) synthesizer.Voice = voice;
+            return SpeechSynthesizer.AllVoices.Where(v => v.Language.StartsWith("es", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(v => v.Language.Equals("es-ES", StringComparison.OrdinalIgnoreCase)).ThenBy(v => v.Gender == VoiceGender.Female)
+                .Select(v => (v.DisplayName, $"{v.DisplayName.Replace("Microsoft ", string.Empty)} · {Country(v.Language)} · {(v.Gender == VoiceGender.Female ? "femenina" : "masculina")}")).ToList();
         }
-        catch { }
-        return synthesizer;
+        catch { return []; }
     }
+
+    private static string Country(string language)
+    {
+        try { return new System.Globalization.RegionInfo(language).DisplayName; } catch (ArgumentException) { return language; }
+    }
+
+    /// <summary>Vuelve a probar las voces en línea (al guardar otra clave o voz).</summary>
+    public static void RetryOnlineVoices() => Rest.Clear();
 
     public static bool IsSpeaking(object owner) => ReferenceEquals(_owner, owner);
 
@@ -85,7 +93,8 @@ internal static partial class SpeechReader
         SetOwner(owner);
         try
         {
-            var audio = await SynthesizeWithAsync(settings, text);
+            Rest.Clear();
+            var audio = settings.Engine is "windows" or "auto" ? await AudioForAsync(text, settings) : await OnlineAsync(settings.Engine, settings, text);
             if (!ReferenceEquals(_owner, owner)) return;
             await PlayBytesAsync(audio);
         }
@@ -138,77 +147,72 @@ internal static partial class SpeechReader
         catch { if (generation == _generation) await PlayNextAsync(); }
     }
 
-    /// <summary>Mientras suena una parte se genera la siguiente (solo con Gemini, que tarda unos segundos).</summary>
+    /// <summary>Mientras suena una parte se genera la siguiente, para que no haya pausas.</summary>
     private static void PrepareAhead()
     {
-        if (Settings?.Invoke() is not { Engine: "auto" or "gemini" or "google" } settings) return;
+        if (Settings?.Invoke() is not { } settings) return;
         lock (Pending)
         {
             if (Pending.First is not { } node) return;
             var text = node.Value.Text;
-            if (!Prepared.ContainsKey(text)) Prepared[text] = SynthesizeWithAsync(settings, text);
+            if (!Prepared.ContainsKey(text)) Prepared[text] = AudioForAsync(text, settings);
         }
     }
 
-    private static async Task<byte[]> AudioForAsync(string text)
+    private static Task<byte[]> AudioForAsync(string text)
     {
-        var settings = Settings?.Invoke() ?? new VoiceSettings("windows", string.Empty, "Kore", string.Empty, GoogleCloudSpeech.DefaultVoice);
-        if (settings.Engine is "auto" or "gemini" or "google")
+        lock (Pending)
+            if (Prepared.Remove(text, out var ready)) return ready;
+        return AudioForAsync(text, Settings?.Invoke() ?? new VoiceSettings("windows", string.Empty, "Kore", string.Empty, GoogleCloudSpeech.DefaultVoice));
+    }
+
+    /// <summary>Voz elegida o, si falla, la de Windows. Automático: Azure → Google Cloud → Windows; Gemini solo si se elige, por su cuota pequeña.</summary>
+    private static async Task<byte[]> AudioForAsync(string text, VoiceSettings settings)
+    {
+        string[] engines = settings.Engine switch
         {
-            Task<byte[]>? task;
-            lock (Pending)
-            {
-                if (Prepared.Remove(text, out task)) { }
-                else task = SynthesizeWithAsync(settings, text);
-            }
-            try { return await task!; }
+            "auto" => [.. settings.AzureKey.Length > 0 ? new[] { "azure" } : [], .. settings.GoogleKey.Length > 0 ? new[] { "google" } : []],
+            "azure" or "google" or "gemini" => [settings.Engine],
+            _ => []
+        };
+        foreach (var engine in engines)
+        {
+            if (Rest.IsResting(engine)) continue;
+            try { return await OnlineAsync(engine, settings, text); }
             catch (Exception error)
             {
-                // Sin cuota, sin Internet o modelo no disponible: se sigue leyendo con la voz de Windows.
-                if (!_warnedFallback)
-                {
-                    _warnedFallback = true;
-                    Warning?.Invoke($"La voz {(settings.Engine == "google" ? "de Google Cloud" : settings.Engine == "auto" ? "en línea" : "de Gemini")} no está disponible ahora (" + Short(error.Message) + "). Se usa la voz de Windows.");
-                }
+                Rest.Failed(engine, error);
+                Warning?.Invoke($"La voz de {EngineName(engine)} no está disponible ahora ({Short(error.Message)}). Sigo leyendo con {(engine != engines[^1] ? "otra voz" : "la voz de Windows")}.");
             }
         }
-        return await WindowsAudioAsync(text);
+        return await WindowsAudioAsync(text, settings.WindowsVoice);
     }
 
-    /// <summary>Genera el audio con el motor configurado (Gemini, Google Cloud TTS o Windows).</summary>
-    private static Task<byte[]> SynthesizeWithAsync(VoiceSettings settings, string text) => settings.Engine switch
-    {
-        "auto" => AutoSynthesizeAsync(settings, text),
-        "gemini" => GeminiSpeech.SynthesizeAsync(text, settings.GeminiKey, settings.GeminiVoice),
-        "google" => GoogleCloudSpeech.SynthesizeAsync(text, settings.GoogleKey, settings.GoogleVoice),
-        _ => WindowsAudioAsync(text)
-    };
+    private static string EngineName(string engine) => engine switch { "azure" => "Microsoft Azure", "google" => "Google Cloud", _ => "Gemini" };
 
-    private static bool _warnedGoogle;
-
-    /// <summary>Automático: Google Cloud (principal) → Gemini (secundaria) → Windows (local, sin Internet).</summary>
-    private static async Task<byte[]> AutoSynthesizeAsync(VoiceSettings settings, string text)
+    private static async Task<byte[]> OnlineAsync(string engine, VoiceSettings settings, string text)
     {
-        if (settings.GoogleKey.Length > 0)
+        // Más de 20 s de silencio equivale a un fallo: es mejor seguir con la voz de Windows.
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        try
         {
-            try { return await GoogleCloudSpeech.SynthesizeAsync(text, settings.GoogleKey, settings.GoogleVoice); }
-            catch (Exception error)
+            return await (engine switch
             {
-                if (!_warnedGoogle)
-                {
-                    _warnedGoogle = true;
-                    Warning?.Invoke("La voz de Google Cloud no está disponible ahora (" + Short(error.Message) + "). Se usa " +
-                                    (settings.GeminiKey.Length > 0 ? "la voz de Gemini." : "la voz de Windows."));
-                }
-            }
+                "azure" => AzureSpeech.SynthesizeAsync(text, settings.AzureKey, settings.AzureRegion, settings.AzureVoice, token: limit.Token),
+                "google" => GoogleCloudSpeech.SynthesizeAsync(text, settings.GoogleKey, settings.GoogleVoice, limit.Token),
+                _ => GeminiSpeech.SynthesizeAsync(text, settings.GeminiKey, settings.GeminiVoice, limit.Token)
+            });
         }
-        if (settings.GeminiKey.Length > 0) return await GeminiSpeech.SynthesizeAsync(text, settings.GeminiKey, settings.GeminiVoice);
-        return await WindowsAudioAsync(text);
+        catch (OperationCanceledException) { throw new TimeoutException("tardó demasiado en responder"); }
     }
 
-    private static async Task<byte[]> WindowsAudioAsync(string text)
+    internal static async Task<byte[]> WindowsAudioAsync(string text, string voiceName)
     {
-        using var stream = await Windows.SynthesizeTextToStreamAsync(text);
+        // Uno por frase: la siguiente se prepara a la vez y el sintetizador no admite dos lecturas simultáneas.
+        using var synthesizer = new SpeechSynthesizer();
+        var name = WindowsVoices() is { Count: > 0 } voices ? voices.FirstOrDefault(v => v.Name == voiceName).Name ?? voices[0].Name : null;
+        if (name is not null) synthesizer.Voice = SpeechSynthesizer.AllVoices.First(v => v.DisplayName == name);
+        using var stream = await synthesizer.SynthesizeTextToStreamAsync(text);
         var bytes = new byte[stream.Size];
         using var reader = new DataReader(stream.GetInputStreamAt(0));
         await reader.LoadAsync((uint)stream.Size);

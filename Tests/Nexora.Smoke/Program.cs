@@ -196,6 +196,8 @@ var phaseModel = new FixtureModel(new Queue<string>([
     Answer("workspace_write_file", new { path = "fase-inicial.txt", content = "estructura lista" }),
     Answer("workspace_run_check", new { check = "npm test" }),
     Answer("plan_complete", new { id = "1" }),
+    Answer(null, null, "Proyecto creado y primera fase verificada."),
+    Answer(null, null, "Proyecto creado y primera fase verificada."),
     Answer(null, null, "Proyecto creado y primera fase verificada.")
 ]));
 var phaseRun = new AgentRun(phaseTask.Id, phaseObjective, RunProfile.From(phaseState));
@@ -210,7 +212,8 @@ using (var verificationRequest = JsonDocument.Parse(phaseModel.RequestBodies[3])
         && planRequest.RootElement.GetProperty("tools")[0].GetProperty("function").GetProperty("name").GetString() == "plan_add"
         && writeRequest.RootElement.GetProperty("tools").EnumerateArray().Any(tool => tool.GetProperty("function").GetProperty("name").GetString() == "workspace_write_file")
         && verificationRequest.RootElement.GetRawText().Contains("workspace_run_check", StringComparison.Ordinal)
-        && File.Exists(Path.Combine(dir, "fase-inicial.txt")) && phasePlan.Completed.Contains("1"),
+        && File.Exists(Path.Combine(dir, "fase-inicial.txt")) && phasePlan.Completed.Contains("1")
+        && phaseTask.Messages.Count(m => m.IsInternal && m.Content.Contains("El encargo no está terminado")) == 2,
         "un proyecto nuevo registra fases antes de escribir y permite completarlas después de una comprobación");
 }
 

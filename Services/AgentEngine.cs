@@ -43,6 +43,9 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             : task.Messages.FirstOrDefault(m => m.Role == "user" && !m.IsInternal)?.Content ?? run.Objective);
         var pending = run.PendingTool;
         var trackProjectPlan = false;
+        // Etapas sin cerrar del encargo y aviso de que acaba de cerrarse una.
+        List<string> openPhases = [];
+        var stageFinished = false;
         var hasUnverifiedChange = false;
         var checkPassedSinceChange = false;
         var localContextLimit = (int?)null;
@@ -81,12 +84,14 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             // petición posterior (p. ej. "levanta el servidor"), que acababa en "el modelo no llamó a la herramienta".
             var requireWorkspaceWrite = enabled.Contains("workspace_write_file")
                 && IsFileCreationRequest(run.Objective, []);
-            var requireProjectPlan = enabled.Contains("plan_add") && IsNewProjectRequest(run.Objective, []);
-            trackProjectPlan = requireProjectPlan;
-            var projectPlanCreated = !requireProjectPlan || task.Messages.Any(message => message.Role == "tool"
-                && message.ToolName == "plan_add" && !message.IsInternal
-                && (message.Content.Contains("[ ]", StringComparison.Ordinal)
-                    || message.Content.Contains("[x]", StringComparison.Ordinal)));
+            var requireProjectPlan = enabled.Contains("plan_add") && (IsNewProjectRequest(run.Objective, []) || TaskBrief.IsLarge(run.Objective));
+            // «Continúa» sigue por la primera etapa sin terminar, también tras cerrar y abrir Nexora.
+            openPhases = enabled.Contains("plan_complete") && TaskBrief.LastPlan(task.Messages) is { } lastPlan ? TaskBrief.OpenPhases(lastPlan.Content) : [];
+            if (!requireProjectPlan && !resume && !TaskBrief.IsFollowUp(run.Objective)) openPhases = [];
+            var phaseNudges = 0;
+            trackProjectPlan = requireProjectPlan || openPhases.Count > 0;
+            // Un plan ya terminado es de un encargo anterior; al reanudar vale el que haya.
+            var projectPlanCreated = !requireProjectPlan || openPhases.Count > 0 || resume && TaskBrief.LastPlan(task.Messages) is not null;
             var workspaceWriteAttempted = false;
             var projectPhaseChanged = false;
             var projectPhaseVerified = false;
@@ -100,6 +105,8 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             // Una continuación hereda los pasos que quedaron a medias, también tras cerrar y abrir Nexora.
             var trackedTasks = resume || TaskBrief.IsFollowUp(run.Objective) ? TaskBrief.LastTodo(task.Messages) is { } lastTodo ? TaskBrief.OpenSteps(lastTodo.Content) : [] : [];
             var droppedTasks = new List<string>();
+            // Pasos que el modelo adelantó sin hacerlos; se avisa una vez de cada uno.
+            var skippedTasks = new List<string>();
             var changedFiles = false;
             var briefReviewed = false;
             var openTasksNudged = false;
@@ -214,6 +221,14 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                         }, display: false);
                         continue;
                     }
+                    if (openPhases.Count > 0 && phaseNudges++ < 2 && round + 1 < rounds)
+                    {
+                        await SaveAsync(new ConversationMessage
+                        {
+                            Role = "user", Content = $"El encargo no está terminado: quedan {openPhases.Count} etapas. Sigue ahora con «{openPhases[0]}». Haz esa etapa completa, compruébala y ciérrala con plan_complete; después continúa con la siguiente. Si no se puede hacer, explica por qué."
+                        }, display: false);
+                        continue;
+                    }
                     if (openTasks.Length > 0 && !openTasksNudged && round + 1 < rounds)
                     {
                         // Un solo aviso: o termina lo que falta o deja la lista al día antes de responder.
@@ -304,6 +319,19 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                     }
                     if (name == "plan_add" && !result.Text.StartsWith("Error", StringComparison.OrdinalIgnoreCase))
                         projectPlanCreated = true;
+                    if (trackProjectPlan && name is "plan_add" or "plan_complete" or "plan_list" && !result.Failed && result.Text.Contains('['))
+                    {
+                        var left = TaskBrief.OpenPhases(result.Text);
+                        if (name == "plan_complete" && left.Count < openPhases.Count)
+                        {
+                            stageFinished = left.Count > 0;
+                            phaseNudges = 0;
+                            // La lista de tareas de la etapa cerrada no debe reclamarse en la siguiente.
+                            openTasks = [];
+                            trackedTasks = [];
+                        }
+                        openPhases = left;
+                    }
 
                     if (name == "todo_write" && !result.Failed)
                     {
@@ -312,6 +340,12 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                         {
                             droppedTasks.AddRange(dropped);
                             warning = $"Tu nueva lista de tareas ya no incluye estos pasos que estaban sin terminar: {string.Join("; ", dropped)}. Si siguen formando parte de lo pedido, vuelve a incluirlos ahora con todo_write; si no, continúa.";
+                        }
+                        var skipped = TaskBrief.Skipped(result.Text).Except(skippedTasks).ToList();
+                        if (skipped.Count > 0)
+                        {
+                            skippedTasks.AddRange(skipped);
+                            warning = (warning is null ? string.Empty : warning + "\n") + $"Has dejado atrás estos pasos de tu lista sin empezarlos: {string.Join("; ", skipped)}. Sigue el orden: si ya están hechos, compruébalos y márcalos completed; si no, hazlos ahora, antes del paso actual. Si dependen de un paso posterior, muévelos detrás de él en la lista con todo_write.";
                         }
                         droppedTasks.RemoveAll(step => TaskBrief.Dropped([step], result.Text).Count == 0);
                         trackedTasks = TaskBrief.OpenSteps(result.Text);
@@ -469,6 +503,9 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 var started = false;
                 var taskContext = $"Objetivo de esta ejecución, proporcionado por el usuario:\n{run.Objective}\n"
                     + StructureNote()
+                    + (openPhases.Count > 0
+                        ? $"Trabajas por etapas. Etapa actual: «{openPhases[0]}»; después quedan {openPhases.Count - 1}. Haz solo esta etapa, completa y de verdad: su lista de tareas con todo_write, un archivo por llamada y su comprobación. Lee solo los archivos que necesite. Al terminar llama a plan_complete y pasa a la siguiente sin esperar al usuario.\n"
+                        : string.Empty)
                     + (TaskBrief.IsFollowUp(run.Objective) ? "Es una continuación: lo que hay que terminar es el encargo que el usuario describió antes en este hilo. Léelo entero, mira qué archivos existen ya y sigue por lo que falte, no solo por el último detalle.\n" : string.Empty)
                     + "Si eliges una herramienta y el propósito del paso no es evidente, acompaña la llamada con una frase breve que conecte la acción con el objetivo. Describe solo el trabajo observable.\n"
                     + "Trabaja en ciclos pequeños: después de cada cambio en archivos o comando que pueda modificar el proyecto, inspecciona el resultado y ejecuta workspace_run_check antes de hacer otro cambio. Si falla, corrige el problema y vuelve a comprobar; no avances basándote en una comprobación fallida.\n"
@@ -504,7 +541,9 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                     try
                     {
                         var compacted = await ContextCompactor.CompactIfNeededAsync(chat, task, settings, budget, token,
-                            () => update(new RunUpdate("compact-start", "Compactando el contexto: resumiendo el trabajo anterior…")));
+                            () => update(new RunUpdate("compact-start", stageFinished ? "Etapa terminada: preparando la siguiente…" : "Compactando el contexto: resumiendo el trabajo anterior…")),
+                            stageFinished && (provider.IsLocal || budget is not null));
+                        stageFinished = false;
                         if (compacted is not null)
                         {
                             journal.Record(run, "compact", $"Contexto compactado: {compacted.Messages} mensajes resumidos", compacted.Summary);

@@ -36,8 +36,32 @@ internal static partial class TaskBrief
         }
         if (LastTodo(messages) is { } todo && !sent.Contains(todo) && OpenSteps(todo.Content).Count > 0)
             result.AppendLine("Última lista de tareas, con pasos sin terminar:").AppendLine(ToolArguments.LimitHeadTail(todo.Content.Trim(), 3_000));
+        if (LastPlan(messages) is { } plan && !sent.Contains(plan) && OpenPhases(plan.Content).Count > 0)
+            result.AppendLine("Etapas del encargo ([x] hechas):").AppendLine(plan.Content.Trim());
         return result.ToString().TrimEnd();
     }
+
+    /// <summary>Pasos sin empezar que quedan por encima del que está en curso: el modelo los está dejando atrás.</summary>
+    public static List<string> Skipped(string todo)
+    {
+        var lines = todo.Split('\n').Select(line => line.Trim()).ToList();
+        var current = lines.FindLastIndex(line => line.StartsWith('▶'));
+        if (current < 0) current = lines.FindLastIndex(line => line.StartsWith('☑'));
+        return lines.Take(Math.Max(0, current)).Where(line => line.StartsWith('☐')).Select(line => line[1..].Trim()).ToList();
+    }
+
+    public static ConversationMessage? LastPlan(IReadOnlyList<ConversationMessage> messages) => messages.LastOrDefault(m => m is { Role: "tool", ToolName: "plan_add" or "plan_complete" or "plan_list" }
+        && (m.Content.Contains("[ ]", StringComparison.Ordinal) || m.Content.Contains("[x]", StringComparison.Ordinal)));
+
+    /// <summary>Etapas sin terminar, en orden y con su identificador.</summary>
+    public static List<string> OpenPhases(string plan) => plan.Split('\n').Select(line => line.Trim()).Where(line => line.StartsWith("[ ]", StringComparison.Ordinal)).Select(line => line[3..].Trim()).ToList();
+
+    /// <summary>
+    /// Encargo que no cabe en una sola tanda: una petición larga, una estructura con muchos archivos o la creación de un producto entero.
+    /// Se hace por etapas para que un modelo con poco contexto complete cada una sin perder el resto.
+    /// </summary>
+    public static bool IsLarge(string objective) => objective.Length >= 2_500 && Build().IsMatch(objective)
+        || Structure([new ConversationMessage { Content = objective }]).Paths.Count(path => !path.EndsWith('/')) >= 8;
 
     /// <summary>Rutas del último árbol de carpetas que escribió el usuario (├── css/ …); las carpetas acaban en «/». Vacío si no dio ninguno.</summary>
     public static (string? Root, List<string> Paths) Structure(IReadOnlyList<ConversationMessage> messages)
@@ -108,6 +132,8 @@ internal static partial class TaskBrief
 
     [GeneratedRegex(@"\b(?:contin\w*|sigue|sigas|seguir|prosig\w*|retoma\w*|reanud\w*|complet\w*|falta\w*|termin\w*|acaba\w*|resto|pendiente\w*|continue|finish|remaining|missing|complete)\b", RegexOptions.IgnoreCase)]
     private static partial Regex FollowUp();
+    [GeneratedRegex(@"\b(?:crea\w*|cr[eé]a\w*|desarroll\w*|dise[nñ]\w*|constru\w*|implement\w*|program\w*|genera\w*|haz|hacer|build|create|develop|implement)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex Build();
     [GeneratedRegex(@"^\W*(?:contin[uú]\w*|sigue|dale|adelante|ok|okay|vale|s[ií]|gracias|continue|go on)\W*$", RegexOptions.IgnoreCase)]
     private static partial Regex OnlyContinue();
     [GeneratedRegex(@"^([\s│|]*)(?:[├└]─+|[+|`\\]-{2,})\s*([^\s#←]+(?: [^\s#←(─-][^\s#←]*)*)")]

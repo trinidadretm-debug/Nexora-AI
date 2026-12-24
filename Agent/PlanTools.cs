@@ -54,6 +54,12 @@ public sealed class PlanTools(AppDatabase database, Func<string?> currentProject
                 var phases = texts.Where(text => !string.IsNullOrWhiteSpace(text)).Take(12).ToArray();
                 if (phases.Length == 0) return Task.FromResult<ToolExecution>("Error: el plan debe incluir al menos una fase.");
                 var existing = database.GetPlan(project);
+                // Un plan terminado es de un encargo anterior: deja sitio al nuevo.
+                if (existing.Count > 0 && existing.All(item => item.Done))
+                {
+                    database.ClearCompletedPlan(project);
+                    existing = [];
+                }
                 if (existing.Count == 0)
                 {
                     foreach (var phase in phases) database.AddPlan(project, phase!);

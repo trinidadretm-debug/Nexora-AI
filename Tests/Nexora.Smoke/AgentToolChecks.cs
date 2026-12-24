@@ -353,6 +353,69 @@ internal static class AgentToolChecks
         await new AgentEngine(new ChatCompletionClient(new HttpClient(builder)), native, journal).ExecuteAsync(new AgentRun(structured.Id, tree, RunProfile.From(state)), structured, state, false,
             (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
         require(builder.RequestBodies[0].Contains("hogar.html, assets/") && structured.Messages.Count(m => m.IsInternal && m.Content.Contains("no existen en el disco: hogar.html")) == 1, "recuerda en cada paso lo que falta de la estructura y no termina sin revisarla");
+        // ---------- Narrador: una voz en línea que falla descansa, y Azure recibe una petición válida
+        var clock = DateTimeOffset.Now;
+        var rest = new OnlineVoiceRest(() => clock);
+        rest.Failed("gemini", new HttpRequestException("cuota", null, System.Net.HttpStatusCode.TooManyRequests));
+        rest.Failed("azure", new TimeoutException());
+        var bothRest = rest.IsResting("gemini") && rest.IsResting("azure") && !rest.IsResting("google");
+        clock = clock.AddMinutes(6);
+        var networkBack = rest.IsResting("gemini") && !rest.IsResting("azure");
+        rest.Clear();
+        require(bothRest && networkBack && !rest.IsResting("gemini"), "una voz en línea que falla no se reintenta en cada frase");
+        var voiceServer = new VoiceServer();
+        var spoken = await AzureSpeech.SynthesizeAsync("Tú & yo <hola>\u0001", "clave-prueba", "East US", "es-MX-DaliaNeural", new HttpClient(voiceServer));
+        var badRegion = false;
+        try { await AzureSpeech.SynthesizeAsync("hola", "clave-prueba", "malo.example/x", AzureSpeech.DefaultVoice, new HttpClient(voiceServer)); }
+        catch (InvalidOperationException) { badRegion = true; }
+        require(spoken.Length == 100 && badRegion && voiceServer.Requests.Count == 1 && voiceServer.Requests[0].Url == "https://eastus.tts.speech.microsoft.com/cognitiveservices/v1"
+            && System.Xml.Linq.XDocument.Parse(voiceServer.Requests[0].Body).Root!.Value == "Tú & yo <hola>" && voiceServer.Requests[0].Body.Contains("es-MX-DaliaNeural"), "la voz de Azure (Jorge y Dalia) envía texto válido y solo a Microsoft");
+        // ---------- Motor: los pasos se hacen en orden
+        object[] Jumped(string first) => [new { text = "Corregir modo claro", status = first }, new { text = "Crear páginas", status = "in_progress" }, new { text = "Entregar", status = "pending" }];
+        var jumping = new TaskConversation { WorkspacePath = project, Messages = [new() { Content = "Haz la lista" }] };
+        var jumpTools = new AgentToolService(native.Desktop);
+        jumpTools.Extensions.Add(new SessionTools());
+        await new AgentEngine(new ChatCompletionClient(new HttpClient(new FixtureModel(new Queue<string>([Tool("todo_write", new { items = Jumped("pending") }), Tool("todo_write", new { items = Jumped("pending") }),
+            Tool("todo_write", new { items = Jumped("completed") }), .. Enumerable.Repeat(Turn(new { content = "Listo." }), 6)])))), jumpTools, journal).ExecuteAsync(new AgentRun(jumping.Id, "Haz la lista", RunProfile.From(state)), jumping, state, false,
+            (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
+        var jumpNotes = jumping.Messages.Where(m => m.IsInternal && m.Content.Contains("Has dejado atrás")).ToList();
+        require(jumpNotes.Count == 1 && jumpNotes[0].Content.Contains("sin empezarlos: Corregir modo claro.") && TaskBrief.Skipped("☑ a\n▶ b\n☐ c").Count == 0, "avisa una vez si el modelo se salta un paso de su lista");
+        // ---------- Motor: encargos grandes por etapas
+        Put("etapas/app.js", "const etapa = 1;");
+        require(TaskBrief.IsLarge("Desarrolla una página web completa." + new string('a', 2_600)) && TaskBrief.IsLarge("mi-web/\n" + string.Concat(Enumerable.Range(1, 9).Select(i => $"├── pagina{i}.html\n")))
+            && !TaskBrief.IsLarge("Crea una función que sume") && !TaskBrief.IsLarge(new string('x', 5_000)), "reconoce los encargos grandes");
+        // Proveedor local sin límite conocido: el resumen normal salta a los 60.000 caracteres y, al cerrar una etapa, a los 15.000.
+        var stageState = new AppState { WorkspacePath = project, PermissionMode = "full", ProviderId = "ollama", Model = "local", GuardrailsEnabled = false };
+        var stageTools = new AgentToolService(native.Desktop);
+        stageTools.Extensions.AddRange([new StagePlan(), new SessionTools()]);
+        var bigOrder = "Desarrolla una web completa con portada y contacto. " + new string('z', 3_000) + " FIN-DEL-ENCARGO";
+        var stages = new TaskConversation { WorkspacePath = project, Messages = [new() { Content = bigOrder }] };
+        var stageModel = new FixtureModel(new Queue<string>([
+            Tool("plan_add", new { items = new[] { "Portada", "Contacto" } }),
+            Tool("workspace_write_file", new { path = "etapas/portada.html", content = "<h1>Portada</h1>" + string.Concat(Enumerable.Repeat("texto ", 4_000)) }),
+            Tool("terminal_run", new { command = "echo x" }), .. Enumerable.Repeat(Turn(new { content = "Portada lista." }), 20)]));
+        await new AgentEngine(new ChatCompletionClient(new HttpClient(stageModel)), stageTools, journal).ExecuteAsync(new AgentRun(stages.Id, bigOrder, RunProfile.From(stageState)), stages, stageState, false,
+            (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
+        if (Environment.GetEnvironmentVariable("NEXORA_TRACE") == "1")
+            foreach (var m in stages.Messages) Console.WriteLine($"  {m.Role}{(m.IsInternal ? "*" : "")} {m.ToolName} {m.Content[..Math.Min(150, m.Content.Length)].ReplaceLineEndings(" ")}");
+        require(stageModel.RequestBodies[1].Contains("Etapa actual: ") && stageModel.RequestBodies[1].Contains("Portada") && stages.Messages.Any(m => m.IsInternal && m.Content.Contains("quedan 2 etapas")), "un encargo grande se divide en etapas y no termina con etapas abiertas");
+
+        // La segunda parte empieza de cero, como tras cerrar Nexora, y cierra las dos etapas.
+        var stagesAgain = JsonSerializer.Deserialize<TaskConversation>(JsonSerializer.Serialize(stages))!;
+        for (var i = 0; i < 60; i++) stagesAgain.Messages.Add(new() { Role = "assistant", Content = $"Relleno {i} " + new string('y', 150) });
+        stagesAgain.Messages.Add(new() { Content = "continúa" });
+        var finishing = new FixtureModel(new Queue<string>([
+            Tool("workspace_run_check", new { check = "node check" }), Tool("plan_complete", new { id = "1" }), Turn(new { content = "Resumen: la portada está HECHA y falta contacto." }),
+            Tool("workspace_run_check", new { check = "node check" }), Tool("plan_complete", new { id = "2" }), .. Enumerable.Repeat(Turn(new { content = "Todo terminado." }), 20)]));
+        var finishRun = new AgentRun(stagesAgain.Id, "continúa", RunProfile.From(stageState));
+        await new AgentEngine(new ChatCompletionClient(new HttpClient(finishing)), stageTools, journal).ExecuteAsync(finishRun, stagesAgain, stageState, false,
+            (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
+        if (Environment.GetEnvironmentVariable("NEXORA_TRACE") == "1")
+            foreach (var m in stagesAgain.Messages.SkipWhile(m => m.Content != "continúa")) Console.WriteLine($"  {m.Role}{(m.IsInternal ? "*" : "")} {m.ToolName} {m.Content[..Math.Min(150, m.Content.Length)].ReplaceLineEndings(" ")}");
+        var afterStage = finishing.RequestBodies.ElementAtOrDefault(3) ?? string.Empty;
+        require(finishing.RequestBodies[0].Contains("FIN-DEL-ENCARGO") && finishing.RequestBodies[0].Contains("Etapa actual: "), "«continúa» retoma la etapa pendiente con el encargo completo");
+        require(stagesAgain.Summary?.StartsWith("Resumen: la portada") == true && afterStage.Contains("FIN-DEL-ENCARGO") && afterStage.Contains("Contacto") && afterStage.Length < finishing.RequestBodies[0].Length, "al cerrar una etapa se despeja el contexto y la siguiente conserva el encargo");
+        require(TaskBrief.OpenPhases(TaskBrief.LastPlan(stagesAgain.Messages)!.Content).Count == 0 && stagesAgain.Messages[^1].Content == "Todo terminado.", "termina cuando todas las etapas están cerradas");
         Put("web/js/app.js", "const claveUnica = 1;");
         require((await Call("fs_regex_search", new { pattern = "claveUnica", glob = "web/js/app.js" })).Text.Contains("app.js") && (await Call("fs_regex_search", new { pattern = "claveUnica", glob = "*.{html,js}" })).Text.Contains("app.js")
             && (await Call("fs_regex_search", new { pattern = "claveUnica", directory = "web", glob = "js/*.js" })).Text.Contains("app.js"), "la búsqueda admite filtros con carpetas y varias extensiones");
@@ -568,7 +631,7 @@ internal static class AgentToolChecks
             var bundled = SkillStore.List(null);
             var known = native.GetToolDefinitions(new AppState { WorkspacePath = dir, PermissionMode = "full", ComputerUseEnabled = true }).Select(d => d.GetProperty("function").GetProperty("name").GetString()!).ToHashSet();
             // Dependen del equipo, de la interfaz o del motor y no siempre están en la prueba.
-            known.UnionWith(["image_generate", "panel_browser", "subagent_run", "ask_user", "plan_add", "workspace_run_check", "server_start", "server_logs", "lab_start", "lab_sql", "project_detect", "http_request", "app_install", "app_list", "system_info", "android_app", "web_fetch", "web_search"]);
+            known.UnionWith(["image_generate", "panel_browser", "subagent_run", "ask_user", "plan_add", "plan_complete", "plan_list", "workspace_run_check", "server_start", "server_logs", "lab_start", "lab_sql", "project_detect", "http_request", "app_install", "app_list", "system_info", "android_app", "web_fetch", "web_search"]);
             var every = new AppState { WorkspacePath = dir, PermissionMode = "full", ComputerUseEnabled = true, TerminalEnabled = true, WebEnabled = true };
             foreach (var executor in new IToolExecutor[] { new DesktopTools(null!), new TerminalTool(), new InstallTools() })
                 known.UnionWith(executor.GetDefinitions(every).Select(d => d.GetProperty("function").GetProperty("name").GetString()!));
@@ -587,5 +650,41 @@ internal static class AgentToolChecks
         }
         finally { SkillStore.BundledFolder = original; }
         require(SkillStore.List(null).Count == 0 && names(state).Contains("skill_load"), "quitar las habilidades propias no toca las del proyecto");
+    }
+}
+
+/// <summary>Plan por etapas en memoria, con la misma salida que PlanTools.</summary>
+internal sealed class StagePlan : IToolExecutor
+{
+    private readonly List<(string Text, bool Done)> _items = [];
+
+    public IEnumerable<JsonElement> GetDefinitions(AppState state)
+    {
+        foreach (var name in new[] { "plan_add", "plan_complete" })
+            yield return JsonSerializer.SerializeToElement(new { type = "function", function = new { name, description = "Etapas", parameters = new { type = "object", properties = new { } } } });
+    }
+
+    public bool Handles(string toolName) => toolName is "plan_add" or "plan_complete";
+
+    public Task<ToolExecution> ExecuteAsync(ChatToolCall call, AppState state, Func<string, string, Task<bool>> confirm, CancellationToken cancellationToken)
+    {
+        using var args = JsonDocument.Parse(call.Function.Arguments);
+        if (call.Function.Name == "plan_add") _items.AddRange(args.RootElement.GetProperty("items").EnumerateArray().Select(i => (i.GetString()!, false)));
+        else
+        {
+            var index = int.Parse(args.RootElement.GetProperty("id").GetString()!) - 1;
+            _items[index] = (_items[index].Text, true);
+        }
+        return Task.FromResult<ToolExecution>(string.Join('\n', _items.Select((item, i) => $"{(item.Done ? "[x]" : "[ ]")} {i + 1} · {item.Text}")));
+    }
+}
+
+internal sealed class VoiceServer : HttpMessageHandler
+{
+    public List<(string Url, string Body)> Requests { get; } = [];
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        Requests.Add((request.RequestUri!.ToString(), await request.Content!.ReadAsStringAsync(token)));
+        return new HttpResponseMessage { Content = new ByteArrayContent(new byte[100]) };
     }
 }
