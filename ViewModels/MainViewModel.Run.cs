@@ -111,6 +111,7 @@ public sealed partial class MainViewModel
             {
                 Queue.Remove(item);
                 _block?.Steps.Add(new SteerStep(item.Text, item.Images));
+                _block?.Tasks?.Append(TaskBrief.RequestStep(item.Text));
                 _block?.Recount();
             }
             CloseThink();
@@ -165,6 +166,9 @@ public sealed partial class MainViewModel
         Timeline.Add(new UserMessageItem(prompt, attachments.Select(p => "@" + Path.GetFileName(p)).ToList(), now, images.ToList()));
 
         var block = _block = new RunBlockItem { IsRunning = true, Header = "Iniciando ejecución autónoma…" };
+        ConversationMessage? lastTodo;
+        lock (thread.Messages) lastTodo = TaskBrief.LastTodo(thread.Messages);
+        InheritTasks(block, lastTodo, content);
         Timeline.Add(block);
         _text = null;
         _think = null;
@@ -634,6 +638,15 @@ public sealed partial class MainViewModel
             return $"{who.Count} · {string.Join(", ", who)}";
         }
         catch (JsonException) { return string.Empty; }
+    }
+
+    /// <summary>La ejecución empieza con la lista que quedó a medias más la petición nueva, sin esperar a que el modelo la envíe.</summary>
+    private static void InheritTasks(RunBlockItem block, ConversationMessage? lastTodo, string request)
+    {
+        if (TaskBrief.Inherited(lastTodo, request) is not { } todo) return;
+        var tasks = new TaskListCard();
+        tasks.Update(todo, block.IsRunning);
+        if (tasks.Lines.Count > 0) block.Tasks = tasks;
     }
 
     private void CompleteToolStep(ToolStep step, ConversationMessage message, RunBlockItem block)

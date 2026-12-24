@@ -38,6 +38,12 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
         var repetition = new RepeatedAction();
         var failures = new FailureStreak();
         var steering = new List<ConversationMessage>();
+        // Lo que aún falta apuntar en la lista de tareas (ver ListNote).
+        List<string> pendingSteps = [], newRequests = [];
+        var listDue = false;
+        // La web cambió y nadie la ha mirado todavía en el navegador (panel_browser check).
+        var pageCheckDue = false;
+        var pageCheckNudges = 0;
         // Idioma del usuario: el de su petición (o, si es muy corta como "continuar", el de su primer mensaje del hilo).
         var language = LanguageHint.Detect(run.Objective.Length >= 25 ? run.Objective
             : task.Messages.FirstOrDefault(m => m.Role == "user" && !m.IsInternal)?.Content ?? run.Objective);
@@ -103,7 +109,11 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             // Pasos sin terminar de la tarjeta de tareas, según la última llamada a todo_write.
             string[] openTasks = [];
             // Una continuación hereda los pasos que quedaron a medias, también tras cerrar y abrir Nexora.
-            var trackedTasks = resume || TaskBrief.IsFollowUp(run.Objective) ? TaskBrief.LastTodo(task.Messages) is { } lastTodo ? TaskBrief.OpenSteps(lastTodo.Content) : [] : [];
+            var trackedTasks = TaskBrief.LastTodo(task.Messages) is { } lastTodo ? TaskBrief.OpenSteps(lastTodo.Content) : [];
+            // Toda petición entra en la lista: hasta que el modelo la envíe con todo_write, se le recuerda lo que debe incluir.
+            pendingSteps = trackedTasks.ToList();
+            listDue = enabled.Contains("todo_write");
+            var roundsWithoutList = 0;
             var droppedTasks = new List<string>();
             // Pasos que el modelo adelantó sin hacerlos; se avisa una vez de cada uno.
             var skippedTasks = new List<string>();
@@ -229,6 +239,15 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                         }, display: false);
                         continue;
                     }
+                    if (pageCheckDue && pageCheckNudges < 2 && round + 1 < rounds)
+                    {
+                        pageCheckNudges++;
+                        await SaveAsync(new ConversationMessage
+                        {
+                            Role = "user", Content = "Cambiaste la web y no has comprobado cómo se ve después del último cambio. Levántala con server_start y ejecuta panel_browser con action check: revisa todas las páginas en escritorio y móvil. Añade a tu lista los fallos que encuentre, corrígelos y repite check. Si no se puede abrir en un navegador, explica por qué al usuario."
+                        }, display: false);
+                        continue;
+                    }
                     if (openTasks.Length > 0 && !openTasksNudged && round + 1 < rounds)
                     {
                         // Un solo aviso: o termina lo que falta o deja la lista al día antes de responder.
@@ -329,12 +348,18 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                             // La lista de tareas de la etapa cerrada no debe reclamarse en la siguiente.
                             openTasks = [];
                             trackedTasks = [];
+                            pendingSteps = [];
+                            // Cada etapa lleva su propia lista.
+                            roundsWithoutList = 0;
                         }
                         openPhases = left;
                     }
 
                     if (name == "todo_write" && !result.Failed)
                     {
+                        listDue = false;
+                        roundsWithoutList = 0;
+                        newRequests.Clear();
                         var dropped = TaskBrief.Dropped(trackedTasks, result.Text).Except(droppedTasks).ToList();
                         if (dropped.Count > 0)
                         {
@@ -349,9 +374,12 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                         }
                         droppedTasks.RemoveAll(step => TaskBrief.Dropped([step], result.Text).Count == 0);
                         trackedTasks = TaskBrief.OpenSteps(result.Text);
+                        pendingSteps = trackedTasks.ToList();
                         openTasks = trackedTasks.ToArray();
                     }
 
+                    if (name == "panel_browser" && !result.Failed && call.Function.Arguments.Contains("\"check\"", StringComparison.Ordinal)) pageCheckDue = false;
+                    if (result.Changed && settings.SubagentDepth == 0 && enabled.Contains("panel_browser") && enabled.Contains("server_start") && IsWebPage(result.ChangedPath, settings.WorkspacePath)) pageCheckDue = true;
                     if (result.Changed)
                     {
                         changedFiles = true;
@@ -437,6 +465,10 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                         Content = "Imágenes devueltas por las herramientas: " + string.Join(", ", viewed.Select(Path.GetFileName))
                     }, display: false);
                 if (pauseForRepetition) { End("repeated"); return; }
+                // Un solo aviso por petición si el modelo se pone a trabajar sin haberla apuntado en la lista.
+                if (listDue && ++roundsWithoutList == 2)
+                    warning = (warning is null ? string.Empty : warning + "\n") + (ListNote() is { Length: > 0 } note ? note.TrimEnd()
+                        : "Llevas varias acciones sin lista de tareas. Si la petición necesita más de un paso, llama ahora a todo_write con sus pasos y síguelos en orden; si es una consulta simple, continúa sin lista.");
                 if (warning is not null)
                     await SaveAsync(new ConversationMessage { Role = "user", Content = warning }, display: false);
             }
@@ -466,6 +498,17 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 : $"El usuario dio una estructura de carpetas y archivos: es obligatoria, con esos mismos nombres y ubicaciones. Comprobado ahora en el disco, todavía faltan {missing.Count}: {string.Join(", ", missing.Take(60))}. Si la tarea es completar el proyecto, inclúyelos en todo_write y créalos con contenido real, no vacíos.\n";
         }
 
+        // Lo que el modelo aún no ha apuntado: pasos que quedaron a medias y peticiones que llegaron mientras trabajaba.
+        string ListNote()
+        {
+            if (!listDue || pendingSteps.Count == 0 && newRequests.Count == 0) return string.Empty;
+            return "Lista de tareas pendiente de actualizar: antes de seguir llama a todo_write con la lista completa. "
+                + (pendingSteps.Count > 0 ? $"Conserva los pasos sin terminar: {string.Join("; ", pendingSteps)}. " : string.Empty)
+                + (newRequests.Count > 0 ? $"Añade la petición nueva, dividida en pasos si hace falta: {string.Join("; ", newRequests)}. "
+                    : TaskBrief.RequestStep(run.Objective) is null ? string.Empty : "Añade los pasos de la petición de esta ejecución. ")
+                + "Después haz los pasos de uno en uno y márcalos al terminarlos. Si la petición es solo una pregunta, respóndela sin cambiar la lista.\n";
+        }
+
         async Task DeliverSteeringAsync()
         {
             if (takeSteering?.Invoke() is { Count: > 0 } fresh) steering.AddRange(fresh);
@@ -478,6 +521,8 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 lock (task.Messages) task.Messages.Add(message);
                 journal.Record(run, "steer", "Mensaje del usuario entregado durante la ejecución", Limit(message.Content, 500));
             }
+            newRequests.AddRange(steering.Select(message => TaskBrief.RequestStep(message.Content)).OfType<string>());
+            if (newRequests.Count > 0) listDue = true;
             steering.Clear();
             task.UpdatedAt = DateTimeOffset.Now;
             nudges = 0;
@@ -503,6 +548,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 var started = false;
                 var taskContext = $"Objetivo de esta ejecución, proporcionado por el usuario:\n{run.Objective}\n"
                     + StructureNote()
+                    + ListNote()
                     + (openPhases.Count > 0
                         ? $"Trabajas por etapas. Etapa actual: «{openPhases[0]}»; después quedan {openPhases.Count - 1}. Haz solo esta etapa, completa y de verdad: su lista de tareas con todo_write, un archivo por llamada y su comprobación. Lee solo los archivos que necesite. Al terminar llama a plan_complete y pasa a la siguiente sin esperar al usuario.\n"
                         : string.Empty)
@@ -752,6 +798,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             return !check.Command.StartsWith("git ", StringComparison.Ordinal);
         if (name == "terminal_run") return result.Summary == "Salida 0" && VerificationCommand().IsMatch(TerminalCommandLine(result.Text));
         if (name == "http_request") return result.Summary?.StartsWith("HTTP 2", StringComparison.Ordinal) == true;
+        if (name == "panel_browser") return result.Summary?.EndsWith("sin fallos visibles", StringComparison.Ordinal) == true;
         if (name == "android_app") return result.Summary?.StartsWith("APK abierto", StringComparison.Ordinal) == true;
         if (name == "server_start")
             return result.Summary?.StartsWith("http", StringComparison.OrdinalIgnoreCase) == true
@@ -762,6 +809,16 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             return result.Text.Contains("Page URL:", StringComparison.OrdinalIgnoreCase)
                 && !System.Text.RegularExpressions.Regex.IsMatch(result.Text, @"(?:\b[1-9]\d*\s+(?:errors?|failed)\b|console error|uncaught exception|pageerror)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         return false;
+    }
+
+    /// <summary>Archivo que cambia lo que se ve en una web con páginas HTML propias.</summary>
+    private static bool IsWebPage(string? path, string? workspace)
+    {
+        var extension = Path.GetExtension(path ?? string.Empty).ToLowerInvariant();
+        if (extension is ".html" or ".htm") return true;
+        if (extension is not (".css" or ".js") || string.IsNullOrWhiteSpace(workspace)) return false;
+        try { return Directory.EnumerateFiles(workspace, "*.html").Any(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
 
     private static bool IsReadOnlyTool(string name) => name is

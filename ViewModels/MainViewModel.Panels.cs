@@ -34,6 +34,7 @@ public sealed partial class MainViewModel
             var googleKey = GoogleCloudSpeech.ReadKey();
             var azureKey = AzureSpeech.ReadKey();
             var localReady = LocalSpeech.IsInstalled(LocalSpeech.Find(_state.LocalVoice));
+            if (!localReady && _state.VoiceEngine is "auto" or "local") _ = DownloadLocalVoiceAsync();
             // Sin la clave del motor elegido se usa directamente la voz de Windows.
             var engine = _state.VoiceEngine switch
             {
@@ -50,6 +51,29 @@ public sealed partial class MainViewModel
         Views.SpeechReader.Warning += message => Post(() => Ui?.Notify(message, true));
         _servers.ServersChanged += () => Post(RefreshDevServers);
         _servers.ServerReady += url => Post(() => BrowseRequested?.Invoke(url));
+    }
+
+    private int _voiceDownload;
+
+    /// <summary>
+    /// La primera vez que hay que hablar se baja la voz local. Antes solo se hacía a mano desde Configuración: quien no lo sabía
+    /// oía siempre la voz de Windows sin ningún aviso. Un intento por sesión; si falla, queda el botón de Configuración.
+    /// </summary>
+    private async Task DownloadLocalVoiceAsync()
+    {
+        if (Interlocked.Exchange(ref _voiceDownload, 1) != 0) return;
+        var voice = LocalSpeech.Find(_state.LocalVoice);
+        Post(() => Ui?.Notify($"Descargando la voz natural de Nexora ({voice.Megabytes} MB, solo una vez). Mientras tanto leo con la voz disponible."));
+        try
+        {
+            await Task.Run(() => LocalSpeech.InstallAsync(voice));
+            Views.SpeechReader.RetryOnlineVoices();
+            Post(() => Ui?.Notify("La voz natural ya está lista: se usa desde la próxima lectura."));
+        }
+        catch (Exception error)
+        {
+            Post(() => Ui?.Notify($"No se pudo descargar la voz natural ({error.Message}). Sigo con otra voz; puedes reintentarlo en Configuración → Apariencia → Descargar esta voz.", true));
+        }
     }
 
     /// <summary>Activa o desactiva una habilidad (SKILL.md) para el agente.</summary>

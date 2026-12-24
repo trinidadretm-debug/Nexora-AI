@@ -118,6 +118,12 @@ public sealed partial class TaskListCard : ObservableObject
         }
     }
 
+    /// <summary>Petición que llega mientras el agente trabaja: aparece al final hasta que el modelo la reparta en pasos.</summary>
+    public void Append(string? step)
+    {
+        if (step is not null && Lines.All(line => line.Text != step)) Lines.Add(new TaskLine { Text = step });
+    }
+
     public void Stop()
     {
         foreach (var line in Lines) line.IsLive = false;

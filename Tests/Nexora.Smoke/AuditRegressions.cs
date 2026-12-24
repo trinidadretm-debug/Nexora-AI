@@ -286,6 +286,12 @@ internal static class AuditRegressions
         var console = await terminal.ExecuteAsync(new() { Function = new() { Name = "terminal_run", Arguments = JsonSerializer.Serialize(new { command = "mysql -u root -N -e \"SELECT CONCAT('P', @@port)\" && echo %DB_PORT%-%DB_DATABASE%", shell = "cmd" }) } }, settings, Confirm, CancellationToken.None);
         var port = servers.Active.Single().Url!.Split(':')[1];
         require(console.Text.Contains("P" + port) && console.Text.Contains($"{port}-tienda"), "las consolas del proyecto apuntan al laboratorio");
+        // El comando real que vació una web: abre cada archivo para escribir antes de leerlo.
+        File.WriteAllText(Path.Combine(project, "vacia.html"), "<h1>Hola</h1>"); File.WriteAllText(Path.Combine(project, "cambia.css"), "a{}");
+        var wiped = await terminal.ExecuteAsync(new() { Function = new() { Name = "terminal_run", Arguments = JsonSerializer.Serialize(new { command = "[IO.File]::WriteAllText(\"$PWD\\vacia.html\", ''); Set-Content cambia.css 'b{}'", shell = "powershell" }) } }, settings, Confirm, CancellationToken.None);
+        require(wiped.Failed && File.ReadAllText(Path.Combine(project, "vacia.html")) == "<h1>Hola</h1>" && wiped.Text.Contains("dejó vacíos 1 archivos (vacia.html)"), "si un comando de consola vacía un archivo, recupera su contenido y lo avisa");
+        var copies = wiped.Text.Split("Copia de cómo estaban antes: ")[^1].Trim();
+        require(File.ReadAllText(Path.Combine(copies, "cambia.css")) == "a{}" && File.ReadAllText(Path.Combine(project, "cambia.css")).Contains("b{}"), "guarda copia de lo que cambia un comando de consola");
         var outside = await terminal.ExecuteAsync(new() { Function = new() { Name = "terminal_run", Arguments = JsonSerializer.Serialize(new { command = "echo [%DB_PORT%]", shell = "cmd" }) } }, new AppState { WorkspacePath = dir, PermissionMode = "full" }, Confirm, CancellationToken.None);
         require(!outside.Text.Contains(port), "otros proyectos no reciben la conexión del laboratorio");
 

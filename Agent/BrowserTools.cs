@@ -19,7 +19,7 @@ public interface IPageBrowser
 /// <summary>Permite al agente ver y usar páginas en el navegador integrado, sin Node.js ni programas externos.</summary>
 public sealed class BrowserTools : IToolExecutor
 {
-    private static readonly string[] Actions = ["open", "read", "click", "fill", "press_enter", "screenshot", "scroll"];
+    private static readonly string[] Actions = ["open", "check", "read", "click", "fill", "press_enter", "screenshot", "scroll"];
     private readonly HashSet<string> _hosts = new(StringComparer.OrdinalIgnoreCase);
     public IPageBrowser? Page { get; set; }
 
@@ -27,7 +27,7 @@ public sealed class BrowserTools : IToolExecutor
     {
         if (Page is null || !state.WebEnabled || !AgentToolService.CanEdit(state.PermissionMode)) yield break;
         yield return ToolHelpers.Definition("panel_browser",
-            "Usa el navegador integrado de Nexora, que el usuario ve en el panel derecho. open abre una URL (también localhost); read devuelve el texto, los errores de consola y los elementos con su ref; " +
+            "Usa el navegador integrado de Nexora, que el usuario ve en el panel derecho. open abre una URL (también localhost) y, si es tu web local, avisa de los fallos que se ven; check revisa esa página y todas las que enlaza en escritorio y móvil (texto invisible, menú sin estilos, zonas vacías, imágenes y enlaces rotos, texto cortado, poco contraste): úsalo antes de dar una web por terminada; read devuelve el texto, los errores de consola y los elementos con su ref; " +
             "click, fill y press_enter actúan sobre un ref; screenshot te muestra la página. Ideal para probar la web que estás haciendo.",
             new
             {
@@ -35,7 +35,7 @@ public sealed class BrowserTools : IToolExecutor
                 properties = new Dictionary<string, object>
                 {
                     ["action"] = new { type = "string", @enum = Actions },
-                    ["url"] = new { type = "string", description = "Para open: dirección http(s) completa." },
+                    ["url"] = new { type = "string", description = "Para open y check: dirección http(s) completa. En check, sin url usa la página abierta." },
                     ["ref"] = new { type = "integer", minimum = 1, description = "Elemento, según el último read." },
                     ["text"] = new { type = "string", description = "Para fill: valor del campo, u opción de una lista." },
                     ["amount"] = new { type = "integer", minimum = -20, maximum = 20, description = "Para scroll: pantallas; negativo sube." }
@@ -58,14 +58,22 @@ public sealed class BrowserTools : IToolExecutor
         if (!Actions.Contains(action)) return Fail("action debe ser " + string.Join(", ", Actions) + ".");
         try
         {
-            if (action == "open")
+            if (action == "open" || action == "check" && ToolHelpers.GetString(root, "url") is { Length: > 0 })
             {
                 if (!Uri.TryCreate(ToolHelpers.GetString(root, "url")?.Trim(), UriKind.Absolute, out var url) || url.Scheme is not ("http" or "https")) return Fail("url debe ser una dirección http(s) completa.");
+                if (action == "check" && !url.IsLoopback) return Fail("check solo revisa tu web local; levántala con server_start.");
                 if (url.UserInfo.Length > 0) return Fail("la URL no puede incluir credenciales.");
                 if (!await VisitAsync(url, confirm)) return "El usuario rechazó abrir la página.";
                 var problem = await page.OpenAsync(url, cancellationToken);
                 if (problem is not null) return Fail(problem);
-                return await ReadAsync(page, cancellationToken);
+                if (action == "check") return await PageAudit.SiteAsync(page, url, cancellationToken);
+                var read = await ReadAsync(page, cancellationToken);
+                if (read.Failed || !url.IsLoopback || await PageAudit.RunAsync(page, url, cancellationToken) is not { } audit) return read;
+                return read with
+                {
+                    Text = PageAudit.Describe(audit) + (audit.Problems.Count > 0 ? "\nCorrígelos antes de dar la página por terminada." : string.Empty) + "\n\n" + read.Text,
+                    Summary = read.Summary + (audit.Problems.Count > 0 ? $" · {audit.Problems.Count} fallos visibles" : string.Empty)
+                };
             }
 
             if (await page.AddressAsync() is not { } current) return Fail("no hay ninguna página abierta; usa open.");
@@ -73,6 +81,9 @@ public sealed class BrowserTools : IToolExecutor
             if (!await VisitAsync(current, confirm)) return "El usuario no permitió usar esta página.";
             switch (action)
             {
+                case "check":
+                    if (!current.IsLoopback) return Fail("check solo revisa tu web local; levántala con server_start.");
+                    return await PageAudit.SiteAsync(page, current, cancellationToken);
                 case "read": return await ReadAsync(page, cancellationToken);
                 case "screenshot":
                     var path = CaptureStore.Save(await page.CaptureAsync(cancellationToken), ".png");

@@ -201,6 +201,12 @@ internal static class AgentToolChecks
         var localPage = await Call("panel_browser", new { action = "open", url = "http://localhost:3000/" });
         var localClick = await Call("panel_browser", new { action = "click", @ref = 1 });
         require(localPage.Text.Contains("[1] button «Enviar»") && localPage.Text.Contains("x is not defined") && localClick.Text.StartsWith("Hecho") && asked.Count == 0, "el navegador integrado prueba la web local sin pedir permisos");
+        panel.Audit = """{"title":"Inicio","painted":true,"problems":["Texto invisible (opacity 0) dentro de div.hero"],"pages":["http://localhost:3000/","http://localhost:3000/contacto.html"]}""";
+        var seenPage = await Call("panel_browser", new { action = "open", url = "http://localhost:3000/" });
+        var site = await Call("panel_browser", new { action = "check", url = "http://localhost:3000/" });
+        require(seenPage.Text.StartsWith("Revisión visual") && seenPage.Text.Contains("Texto invisible") && site.Text.Contains("de 2 páginas") && site.Text.Contains("[/, contacto.html] Texto invisible")
+            && (await Call("panel_browser", new { action = "check", url = "https://example.com/" })).Failed, "revisa cómo se ven todas las páginas de la web local y agrupa los fallos repetidos");
+        panel.Audit = null;
         await Call("panel_browser", new { action = "open", url = "https://example.com/" });
         panel.Password = true;
         var passwordFill = await Call("panel_browser", new { action = "fill", @ref = 1, text = "x" });
@@ -342,6 +348,22 @@ internal static class AgentToolChecks
         require(reopened.Messages.Count(m => m.IsInternal && m.Content.Contains("ya no incluye estos pasos") && m.Content.Contains("Crear las páginas que faltan")) == 1, "avisa una vez si el modelo borra de su lista un paso sin terminar");
         require(reopened.Messages.Count(m => m.IsInternal && m.Content.StartsWith("Antes de terminar, compara")) == 1 && reopened.Messages[^1].Content == "Falta hogar.html.", "antes de terminar compara lo hecho con lo pedido");
         require(TaskBrief.IsFollowUp("falta completar el promot dado. analizar y completar todo") && !TaskBrief.IsFollowUp("Suma 2 y 2") && TaskBrief.Dropped(["Crear las páginas que faltan"], "▶ Creando páginas que faltan").Count == 0, "reconoce las continuaciones y los pasos redactados de otra forma");
+        var half = new ConversationMessage { Role = "tool", ToolName = "todo_write", Content = "Sigo\n☑ a\n▶ b" };
+        require(TaskBrief.Inherited(half, "continua") == half.Content && TaskBrief.Inherited(half, "Cambia el logo\nque sea azul") == half.Content + "\n☐ Cambia el logo" && TaskBrief.Inherited(null, "continua") is null
+            && TaskBrief.Inherited(new() { Content = "☑ a\n☑ b" }, "continua") is null, "al continuar se conserva la tarjeta de tareas que quedó a medias");
+        // Una petición nueva, o enviada a mitad del trabajo, se suma a la lista sin perder lo pendiente.
+        var listThread = new TaskConversation { WorkspacePath = project, Messages = [new() { Content = "Crea la web" }, new() { Role = "assistant", ToolCalls = [new() { Id = "h", Function = new() { Name = "todo_write", Arguments = "{}" } }] }, new() { Role = "tool", ToolName = "todo_write", ToolCallId = "h", Content = "Sigo\n☑ Revisar\n▶ Dibujar portada" }, new() { Content = "Cambia el logo" }] };
+        var lister = new FixtureModel(new Queue<string>([
+            Tool("workspace_list_files", new { directory = "." }),
+            Tool("workspace_read_file", new { path = "tarjetas.css" }),
+            Tool("todo_write", new { items = new[] { new { text = "Dibujar portada", status = "completed" }, new { text = "Cambiar el logo", status = "completed" }, new { text = "Revisar el pie", status = "completed" } } }),
+            Turn(new { content = "Listo." }), Turn(new { content = "Listo." })]));
+        var steerPolls = 0;
+        await new AgentEngine(new ChatCompletionClient(new HttpClient(lister)), native, journal).ExecuteAsync(new AgentRun(listThread.Id, "Cambia el logo", RunProfile.From(state)), listThread, state, false,
+            (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None, () => ++steerPolls == 2 ? [new ConversationMessage { Content = "Revisa el pie" }] : []);
+        require(lister.RequestBodies[0].Contains("Conserva los pasos sin terminar: Dibujar portada") && !lister.RequestBodies[0].Contains("Revisa el pie")
+            && lister.RequestBodies[1].Contains("petici\\u00F3n nueva, dividida en pasos si hace falta: Revisa el pie") | lister.RequestBodies[1].Contains("petición nueva, dividida en pasos si hace falta: Revisa el pie"), "cada petición nueva se añade a la lista de tareas junto a lo pendiente");
+        require(listThread.Messages.Count(m => m.IsInternal && m.Content.Contains("Lista de tareas pendiente de actualizar")) == 1 && !lister.RequestBodies[3].Contains("Añade la petición nueva"), "avisa una vez si el modelo trabaja sin apuntar la petición");
         // Los saltos «\r» son los que envía el cuadro de texto de Windows.
         var tree = "así:\rmi-web/\r│\r├── index.html\r├── hogar.html   # tienda\r│\r├── assets/\r│   ├── css/\r│   │   └── style.css\r│   ├── images\r│   │   └── logo.svg\r│   └── fonts/\r│\r└── README.md";
         var structure = TaskBrief.Structure([new() { Content = tree }, new() { Content = "continúa -- por favor" }]);
@@ -559,11 +581,13 @@ internal static class AgentToolChecks
     {
         private Uri? _address;
         public bool Password { get; set; }
+        /// <summary>Resultado de la revisión visual; null si la página no se deja revisar.</summary>
+        public string? Audit { get; set; }
         public Task<string?> OpenAsync(Uri address, CancellationToken token) { _address = address; return Task.FromResult<string?>(null); }
         public Task<Uri?> AddressAsync() => Task.FromResult(_address);
         public Task<byte[]> CaptureAsync(CancellationToken token) => Task.FromResult(new byte[] { 1 });
         public Task<string> EvaluateAsync(string script, CancellationToken token) => Task.FromResult(
-            script == "document.readyState" ? "\"complete\"" : script.StartsWith("(() =>") ? """{"title":"Prueba","url":"u","text":"Hola","errors":["x is not defined"],"elements":["[1] button «Enviar»"]}"""
+            Audit is not null && script.Contains("requestAnimationFrame") ? "\"started\"" : Audit is not null && script.StartsWith("(window.__nexoraAudit") ? Audit : script == "document.readyState" ? "\"complete\"" : script.StartsWith("(() =>") ? """{"title":"Prueba","url":"u","text":"Hola","errors":["x is not defined"],"elements":["[1] button «Enviar»"]}"""
             : script.Contains("password:") ? $$"""{"label":"Enviar","password":{{(Password ? "true" : "false")}}}""" : "\"ok\"");
     }
 

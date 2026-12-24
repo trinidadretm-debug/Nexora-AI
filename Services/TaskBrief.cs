@@ -114,6 +114,24 @@ internal static partial class TaskBrief
     public static ConversationMessage? LastTodo(IReadOnlyList<ConversationMessage> messages) =>
         messages.LastOrDefault(m => m is { Role: "tool", ToolName: "todo_write" } && !m.Content.StartsWith("Error", StringComparison.Ordinal));
 
+    /// <summary>
+    /// Lista con la que empieza una petición: la que quedó a medias, más la petición nueva como último paso. Así la tarjeta se ve
+    /// desde el principio y nada de lo pendiente se pierde. Null si no quedaba nada a medias.
+    /// </summary>
+    public static string? Inherited(ConversationMessage? lastTodo, string? request)
+    {
+        if (lastTodo is null || OpenSteps(lastTodo.Content).Count == 0) return null;
+        return RequestStep(request) is { } step ? lastTodo.Content.TrimEnd() + "\n☐ " + step : lastTodo.Content;
+    }
+
+    /// <summary>Una petición nueva como paso de la lista; null si solo pide seguir con lo que ya hay.</summary>
+    public static string? RequestStep(string? request)
+    {
+        var line = request?.ReplaceLineEndings("\n").Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0);
+        if (line is null || OnlyContinue().IsMatch(request!)) return null;
+        return line.Length <= 90 ? line : line[..89].TrimEnd() + "…";
+    }
+
     public static List<string> OpenSteps(string todo) => todo.Split('\n').Select(line => line.Trim()).Where(line => line.StartsWith('▶') || line.StartsWith('☐')).Select(line => line[1..].Trim()).ToList();
 
     /// <summary>Pasos sin terminar que ya no aparecen, ni siquiera redactados de otra forma, en la lista nueva.</summary>

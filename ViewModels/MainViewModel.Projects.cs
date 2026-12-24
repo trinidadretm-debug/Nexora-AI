@@ -229,7 +229,7 @@ public sealed partial class MainViewModel
     {
         Timeline.Clear();
         RunBlockItem? block = null;
-        ConversationMessage? lastUser = null;
+        ConversationMessage? lastUser = null, lastTodo = null;
         var calls = new Dictionary<string, ToolStep>();
         List<ConversationMessage> messages;
         lock (conversation.Messages) messages = conversation.Messages.ToList();
@@ -240,6 +240,7 @@ public sealed partial class MainViewModel
             {
                 var steer = CreateUserItem(message);
                 block.Steps.Add(new SteerStep(steer.Text, message.Images ?? []));
+                block.Tasks?.Append(TaskBrief.RequestStep(steer.Text));
                 continue;
             }
             if (message.Role == "user")
@@ -252,6 +253,7 @@ public sealed partial class MainViewModel
             if (block is null)
             {
                 block = new RunBlockItem { StartMessage = lastUser, Workspace = ActiveProject?.Path ?? string.Empty, UndoAction = UndoRunAsync };
+                InheritTasks(block, lastTodo, lastUser?.Content ?? string.Empty);
                 Timeline.Add(block);
             }
             if (message.Role == "assistant")
@@ -268,6 +270,7 @@ public sealed partial class MainViewModel
             else if (message.Role == "tool" && message.ToolCallId is { } id && calls.TryGetValue(id, out var tool))
             {
                 CompleteToolStep(tool, message, block);
+                lastTodo = TaskBrief.LastTodo([message]) ?? lastTodo;
             }
         }
         var blocks = Timeline.OfType<RunBlockItem>().ToList();

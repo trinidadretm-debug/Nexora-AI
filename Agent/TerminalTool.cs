@@ -242,6 +242,8 @@ public sealed partial class TerminalTool : IToolExecutor
         var start = CreateStartInfo(shell, command, directory);
         if (start is null) return "Error: shell no válido.";
 
+        // Las órdenes de solo lectura también pasan por aquí: no hay forma fiable de saber qué escribirá un comando.
+        var guard = await Task.Run(() => ConsoleGuard.Remember(state.WorkspacePath), cancellationToken);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(timeout));
         var output = new StringBuilder();
@@ -274,7 +276,8 @@ public sealed partial class TerminalTool : IToolExecutor
         }
         catch (OperationCanceledException)
         {
-            try { process.Kill(entireProcessTree: true); } catch { }
+            try { process.Kill(entireProcessTree: true); process.WaitForExit(3_000); } catch { }
+            if (cancellationToken.IsCancellationRequested) guard.Review();
             cancellationToken.ThrowIfCancellationRequested();
             timedOut = true;
         }
@@ -285,9 +288,10 @@ public sealed partial class TerminalTool : IToolExecutor
             ? $"$ {command}\n[tiempo agotado tras {timeout} s]"
             : $"$ {command}\n[código de salida {process.ExitCode} · {watch.Elapsed.TotalSeconds:0.0} s]";
         if (adjustment is not null) header = $"[Nexora] {adjustment}\n{header}";
-        return new ToolExecution(header + "\n" + ToolHelpers.Limit(text, 16_000),
-            Summary: timedOut ? "Tiempo agotado" : $"Salida {process.ExitCode}",
-            Failed: timedOut || process.ExitCode != 0);
+        var (notice, emptied) = await Task.Run(guard.Review, CancellationToken.None);
+        return new ToolExecution(header + "\n" + ToolHelpers.Limit(text, 16_000) + (notice is null ? string.Empty : "\n" + notice),
+            Summary: timedOut ? "Tiempo agotado" : emptied ? "Vació archivos: contenido restaurado" : $"Salida {process.ExitCode}",
+            Failed: timedOut || emptied || process.ExitCode != 0);
     }
 
     internal static string? FindOnPath(string fileName) =>
