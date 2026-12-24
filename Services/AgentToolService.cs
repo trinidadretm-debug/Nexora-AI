@@ -62,6 +62,7 @@ public sealed class AgentToolService(DesktopAutomationService desktop)
     private const int MaxSearchEntries = 25_000;
     private const long MaxSearchBytes = 64_000_000;
     private readonly DesktopAutomationService _desktop = desktop;
+    internal DesktopAutomationService Desktop => _desktop;
     private static readonly HashSet<string> IgnoredDirectories = new(StringComparer.OrdinalIgnoreCase)
     {
         ".git", ".vs", ".idea", "node_modules", "bin", "obj", "dist", "build", ".nexora",
@@ -104,8 +105,7 @@ public sealed class AgentToolService(DesktopAutomationService desktop)
                 """{"type":"function","function":{"name":"computer_list_windows","description":"Enumera las ventanas accesibles abiertas en Windows.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}""",
                 """{"type":"function","function":{"name":"computer_activate_window","description":"Activa una ventana que apareció en la observación más reciente.","parameters":{"type":"object","properties":{"window_id":{"type":"string"}},"required":["window_id"],"additionalProperties":false}}}""",
                 """{"type":"function","function":{"name":"computer_invoke_control","description":"Activa un control UI Automation observado; requiere confirmación del usuario.","parameters":{"type":"object","properties":{"control_id":{"type":"string"}},"required":["control_id"],"additionalProperties":false}}}""",
-                """{"type":"function","function":{"name":"computer_set_control_text","description":"Establece texto en un control accesible observado; no admite campos de contraseña y requiere confirmación.","parameters":{"type":"object","properties":{"control_id":{"type":"string"},"text":{"type":"string"}},"required":["control_id","text"],"additionalProperties":false}}}""",
-                """{"type":"function","function":{"name":"computer_type_text","description":"Escribe texto en el campo de edición accesible que tenga el foco en una ventana observada; requiere confirmación.","parameters":{"type":"object","properties":{"window_id":{"type":"string"},"text":{"type":"string"}},"required":["window_id","text"],"additionalProperties":false}}}"""
+                """{"type":"function","function":{"name":"computer_set_control_text","description":"Establece texto en un control accesible observado; no admite campos de contraseña y requiere confirmación.","parameters":{"type":"object","properties":{"control_id":{"type":"string"},"text":{"type":"string"}},"required":["control_id","text"],"additionalProperties":false}}}"""
             ]);
         }
         return definitions.Select(definition =>

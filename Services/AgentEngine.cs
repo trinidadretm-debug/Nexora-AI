@@ -95,6 +95,9 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             // Acciones aplazadas por ir detrás de otra con efectos: el modelo no puede darlas por hechas.
             var deferredCalls = new Dictionary<string, string>(StringComparer.Ordinal);
             var deferredNudges = 0;
+            // Pasos sin terminar de la tarjeta de tareas, según la última llamada a todo_write.
+            string[] openTasks = [];
+            var openTasksNudged = false;
             var fileWriteNudges = 0;
             for (var round = 0; round < rounds; round++)
             {
@@ -206,6 +209,17 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                         }, display: false);
                         continue;
                     }
+                    if (openTasks.Length > 0 && !openTasksNudged && round + 1 < rounds)
+                    {
+                        // Un solo aviso: o termina lo que falta o deja la lista al día antes de responder.
+                        var list = string.Join("; ", openTasks);
+                        openTasksNudged = true;
+                        await SaveAsync(new ConversationMessage
+                        {
+                            Role = "user", Content = $"Tu lista de tareas aún tiene pasos sin completar: {list}. Si falta trabajo, continúa. Si ya está hecho, actualiza todo_write y responde al usuario. Si algo no se puede hacer, explícalo."
+                        }, display: false);
+                        continue;
+                    }
                     End(run.NeedsVerification ? run.VerificationPassed == true ? "verified" : "unverified" : "answered");
                     return;
                 }
@@ -270,6 +284,9 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                     }
                     if (name == "plan_add" && !result.Text.StartsWith("Error", StringComparison.OrdinalIgnoreCase))
                         projectPlanCreated = true;
+
+                    if (name == "todo_write" && !result.Failed)
+                        openTasks = result.Text.Split('\n').Select(line => line.Trim()).Where(line => line.StartsWith('▶') || line.StartsWith('☐')).Select(line => line[1..].Trim()).ToArray();
 
                     if (result.Changed)
                     {
@@ -352,7 +369,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                     await SaveAsync(new ConversationMessage
                     {
                         Role = "user", Images = viewed,
-                        Content = "Imágenes solicitadas con view_image: " + string.Join(", ", viewed.Select(Path.GetFileName))
+                        Content = "Imágenes devueltas por las herramientas: " + string.Join(", ", viewed.Select(Path.GetFileName))
                     }, display: false);
                 if (pauseForRepetition) { End("repeated"); return; }
                 if (warning is not null)
@@ -514,7 +531,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 catch (HttpRequestException error) when (!started && error.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound
                     or HttpStatusCode.UnsupportedMediaType or HttpStatusCode.UnprocessableEntity && DropViewedImages())
                 {
-                    journal.Record(run, "retry", "El modelo rechazó las imágenes de view_image; se continúa sin ellas.", error.Message);
+                    journal.Record(run, "retry", "El modelo rechazó las imágenes de las herramientas; se continúa sin ellas.", error.Message);
                     update(new RunUpdate("retry", $"{settings.Model} no aceptó la imagen; continúo sin ella…"));
                 }
                 // Local servers may be reloading the model or freeing VRAM: allow more attempts and longer waits.
@@ -573,13 +590,13 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
 
     /// <summary>
     /// En Acceso total con «sin confirmaciones», las autorizaciones rutinarias (comandos, comprobaciones, servidores,
-    /// herramientas MCP, edición de archivos) se conceden solas. Siguen pidiéndose las de Guardrails (comandos
-    /// destructivos) y las de control del escritorio (escribir o pulsar en otras aplicaciones).
+    /// herramientas MCP, edición de archivos) se conceden solas. Las de control del escritorio tienen su propio ajuste,
+    /// desactivado por defecto, y las de Guardrails (comandos destructivos) se piden siempre.
     /// </summary>
     internal static bool AutoApproves(AppState settings, string title) =>
-        settings.PermissionMode == "full" && settings.FullAutoApprove
+        settings.PermissionMode == "full"
         && !title.StartsWith("guardrail:", StringComparison.Ordinal)
-        && !title.Contains("escritorio", StringComparison.OrdinalIgnoreCase);
+        && (title.Contains("escritorio", StringComparison.OrdinalIgnoreCase) ? settings.DesktopAutoApprove : settings.FullAutoApprove);
 
     /// <summary>Herramienta inexistente o desactivada: sugiere la que el modelo probablemente quería.</summary>
     internal static string UnknownTool(string name, IReadOnlySet<string> enabled)
@@ -587,6 +604,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
         var lower = name.ToLowerInvariant();
         string? suggestion = lower switch
         {
+            _ when lower.Contains("mysql") || lower.Contains("sql") || lower.Contains("database") => "lab_sql",
             _ when lower.Contains("server") || lower.Contains("serve") => "server_start",
             _ when lower.Contains("command") || lower.Contains("shell") || lower.Contains("exec") || lower.Contains("terminal") || lower.Contains("run") => "terminal_run",
             _ when lower.Contains("write") || lower.Contains("create") || lower.Contains("save") => "workspace_write_file",
@@ -631,7 +649,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
     /// prueba/compilación/lint o una petición HTTP en terminal, un servidor iniciado o el navegador. Un "dir" no verifica nada.
     /// </summary>
     private static bool IsVerificationAttempt(string name, ToolExecution result) => result.Check is not null
-        || name is "server_start" or "http_request"
+        || name is "server_start" or "http_request" or "panel_browser"
         || name == "terminal_run" && VerificationCommand().IsMatch(TerminalCommandLine(result.Text))
         || name.StartsWith("mcp__playwright__", StringComparison.OrdinalIgnoreCase);
 
@@ -664,7 +682,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
         "fs_regex_search" or "fs_tree" or "plan_list" or "project_detect" or
         "fs_glob" or "fs_read_many" or "code_outline" or "code_find_symbol" or "git_inspect" or "view_image" or
         "web_search" or "web_fetch" or "todo_write" or "skill_load" or
-        "computer_list_windows" or "computer_observe_controls" or
+        "computer_list_windows" or "computer_observe_controls" or "computer_screenshot" or
         "server_logs" or "server_list"
         // Lecturas del navegador Playwright: no cambian la página.
         || name.StartsWith("mcp__", StringComparison.Ordinal) && Regex.IsMatch(name,

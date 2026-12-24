@@ -49,6 +49,16 @@ internal static class ActivityNarration
         "computer_observe_controls" => "Estoy identificando los controles disponibles en la ventana.",
         "computer_activate_window" => "Estoy intentando traer la ventana seleccionada al frente.",
         "computer_invoke_control" => "Estoy intentando activar el control seleccionado.",
+        "image_generate" => $"Estoy generando la imagen {Quote(target, "del proyecto")}. Puede tardar unos minutos.",
+        "lab_start" => "Estoy preparando el laboratorio de pruebas con MySQL.",
+        "lab_sql" => "Estoy consultando la base de datos de pruebas.",
+        "panel_browser" => "Estoy usando el navegador integrado.",
+        "app_install" => $"Estoy buscando o instalando {Quote(target, "un programa")}.",
+        "file_download" => $"Estoy descargando {Quote(target, "un archivo")}.",
+        "computer_screenshot" => "Estoy mirando la pantalla.",
+        "computer_mouse" => "Estoy usando el ratón.",
+        "computer_keyboard" => "Estoy usando el teclado.",
+        "computer_open" => $"Estoy abriendo {Quote(target, "el programa")}.",
         "computer_set_control_text" or "computer_type_text" => "Estoy preparando el texto para introducirlo en el campo seleccionado.",
         _ => "Estoy consultando la herramienta solicitada."
     };

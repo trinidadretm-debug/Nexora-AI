@@ -322,6 +322,36 @@
                         </ItemsControl.ItemsPanel>
                     </ItemsControl>
                 </Border>
+                <!-- Tarjeta de tareas: qué va a hacer el agente y por dónde va -->
+                <Border Style="{StaticResource CardBorder}" CornerRadius="10" Padding="16,14" Margin="0,4,0,0" HorizontalAlignment="Stretch"
+                        Visibility="{x:Bind views:Ui.VisibleIfNotNull(Tasks), Mode=OneWay}" AutomationProperties.Name="Tareas del agente">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="{x:Bind Tasks.Intro, Mode=OneWay}" FontWeight="SemiBold" Foreground="{ThemeResource SolTextBright}" TextWrapping="Wrap"
+                                   Visibility="{x:Bind views:Ui.VisibleIfText(Tasks.Intro), Mode=OneWay, FallbackValue=Collapsed}" />
+                        <ItemsControl ItemsSource="{x:Bind Tasks.Lines, Mode=OneWay}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate><StackPanel Spacing="9" /></ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:TaskLine">
+                                    <Grid ColumnSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="16" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Ellipse Width="14" Height="14" VerticalAlignment="Center" Stroke="{ThemeResource SolTextMuted}" StrokeThickness="1.4" StrokeDashArray="2,1.6"
+                                                 Visibility="{x:Bind views:Ui.Visible(IsPending), Mode=OneWay}" />
+                                        <ProgressRing Width="16" Height="16" MinWidth="16" MinHeight="16" VerticalAlignment="Center" IsActive="{x:Bind IsActive, Mode=OneWay}"
+                                                      Visibility="{x:Bind views:Ui.Visible(IsActive), Mode=OneWay}" />
+                                        <FontIcon Glyph="&#xE73E;" FontSize="13" Foreground="{StaticResource SolGreen}" VerticalAlignment="Center"
+                                                  Visibility="{x:Bind views:Ui.Visible(IsDone), Mode=OneWay}" />
+                                        <TextBlock Grid.Column="1" Text="{x:Bind Text, Mode=OneWay}" Foreground="{x:Bind views:Ui.TaskBrush(IsActive), Mode=OneWay}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </Border>
             </StackPanel>
         </DataTemplate>
 
@@ -983,7 +1013,7 @@
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
                 <TextBlock Text="SERVIDORES DE DESARROLLO" Style="{StaticResource SectionLabel}" />
-                <TextBlock Grid.Row="1" Text="No hay servidores activos. El agente los inicia con server_start (php -S, npm run dev, MySQL…) y se cierran al salir de Nexora."
+                <TextBlock Grid.Row="1" Text="No hay servidores activos. El agente los inicia (webs, API y el MySQL del laboratorio de pruebas) en puertos libres desde el 9000 y se cierran al salir de Nexora."
                            TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource SolTextMuted}" Visibility="{x:Bind views:Ui.VisibleIfNone(ViewModel.DevServers.Count), Mode=OneWay}" />
                 <ItemsControl Grid.Row="2" ItemsSource="{x:Bind ViewModel.DevServers}">
                     <ItemsControl.ItemsPanel>

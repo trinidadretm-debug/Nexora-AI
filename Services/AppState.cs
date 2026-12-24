@@ -39,6 +39,8 @@ public sealed class AppState
     public bool GuardrailsEnabled { get; set; } = true;
     /// <summary>Acceso total sin confirmaciones rutinarias (solo se piden las de Guardrails y las de escritorio).</summary>
     public bool FullAutoApprove { get; set; } = true;
+    /// <summary>En Acceso total, el agente usa ratón, teclado y capturas sin confirmar cada acción.</summary>
+    public bool DesktopAutoApprove { get; set; }
     public string TerminalShell { get; set; } = "pwsh";
     public bool MicaEnabled { get; set; }
     public bool SidebarVisible { get; set; } = true;

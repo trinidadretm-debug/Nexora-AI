@@ -13,6 +13,21 @@ const { add } = require('./add.cjs');
 test('sums two numbers', () => assert.equal(add(2, 3), 5));
 """);
 File.WriteAllText(Path.Combine(dir, "Package.appxmanifest"), "<Package />");
+if (args is ["--ventana-prueba", var resultFile])
+{
+    // Aplicación de destino para la prueba real de escritorio (NEXORA_LIVE_DESKTOP_TEST=1).
+    var ui = new Thread(() =>
+    {
+        var box = new System.Windows.Forms.TextBox { Multiline = true, BackColor = System.Drawing.Color.Yellow, Bounds = new(30, 30, 400, 80) };
+        var button = new System.Windows.Forms.Button { BackColor = System.Drawing.Color.Lime, FlatStyle = System.Windows.Forms.FlatStyle.Flat, Bounds = new(30, 150, 200, 60) };
+        button.Click += (_, _) => File.WriteAllText(resultFile, box.Text);
+        System.Windows.Forms.Application.Run(new System.Windows.Forms.Form { Text = "Prueba Nexora", ClientSize = new(480, 260), Controls = { button, box }, StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen });
+    });
+    ui.SetApartmentState(ApartmentState.STA);
+    ui.Start();
+    ui.Join();
+    return;
+}
 var tools = new AgentToolService(new DesktopAutomationService());
 var state = new AppState { WorkspacePath = dir, PermissionMode = "autonomous" };
 async Task<ToolExecution> Tool(string name, object args, bool allow = true) =>
@@ -95,7 +110,7 @@ if ((originalPath ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmpt
     Require(pnpm.Check is { Passed: true }, "pnpm inicia y ejecuta la prueba");
 }
 else Console.WriteLine("OMITIDA: pnpm no está instalado; no se comprueba «pnpm test»");
-Require(tools.GetToolDefinitions("", "computer-use").Count == 6, "Computer Use no exige una carpeta");
+Require(tools.GetToolDefinitions("", "computer-use").Count == 5, "Computer Use no exige una carpeta");
 
 File.WriteAllText(Path.Combine(dir, "add.cjs"), "exports.add = (a, b) => a - b;\r\n");
 var journal = new RunJournal(AppStateStore.DataDirectory);

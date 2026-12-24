@@ -129,7 +129,6 @@ public sealed partial class ProjectInspector : IToolExecutor
         var database = DatabaseConfig(root);
         if (database is not null || found.Any(f => f.EndsWith(".sql", StringComparison.OrdinalIgnoreCase)) || counts.ContainsKey("SQL"))
         {
-            var mysqlUp = IsPortOpen(3306);
             text.AppendLine("Base de datos:");
             if (database is not null) text.AppendLine(database);
             var scripts = found.Where(f => f.EndsWith(".sql", StringComparison.OrdinalIgnoreCase)).ToList();
@@ -139,10 +138,7 @@ public sealed partial class ProjectInspector : IToolExecutor
                 var createsDb = CreateDatabase().IsMatch(sql);
                 text.AppendLine($"  Script {script}: {(createsDb ? "crea/selecciona su propia base" : "NO crea la base (solo tablas): créala antes e impórtalo dentro de ella")}.");
             }
-            text.AppendLine(Locate("mysql.exe") is null
-                ? "  mysql no está instalado."
-                : mysqlUp ? "  MySQL responde en el puerto 3306."
-                : "  MySQL NO responde en el puerto 3306: arráncalo con server_start antes de probar la app (ver la descripción de server_start).");
+            text.AppendLine("  Para probar usa lab_start (MySQL aislado; puede importar el script): no toca el MySQL del usuario.");
         }
         return text.ToString().TrimEnd();
     }
@@ -184,16 +180,6 @@ public sealed partial class ProjectInspector : IToolExecutor
         catch { return string.Empty; }
     }
 
-    private static bool IsPortOpen(int port)
-    {
-        try
-        {
-            using var client = new System.Net.Sockets.TcpClient();
-            return client.ConnectAsync("127.0.0.1", port).Wait(400) && client.Connected;
-        }
-        catch { return false; }
-    }
-
     [System.Text.RegularExpressions.GeneratedRegex(@"(?:DB_NAME|DB_DATABASE|DATABASE_NAME)['""]?\s*(?:,|=>|=)\s*['""]?(?<v>[\w\-]+)|dbname=(?<v>[\w\-]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
     private static partial System.Text.RegularExpressions.Regex DbName();
 
@@ -211,7 +197,7 @@ public sealed partial class ProjectInspector : IToolExecutor
         if (counts.ContainsKey("PHP"))
         {
             var docroot = Directory.Exists(Path.Combine(root, "public")) ? " -t public" : string.Empty;
-            yield return rootFiles.Contains("artisan") ? "php artisan serve --port=8000  (Laravel)" : $"php -S localhost:8000{docroot}";
+            yield return rootFiles.Contains("artisan") ? "php artisan serve --port={port}  (Laravel)" : $"php -S localhost:{{port}}{docroot}";
         }
         if (rootFiles.Contains("package.json"))
         {
@@ -225,13 +211,13 @@ public sealed partial class ProjectInspector : IToolExecutor
             catch (JsonException) { }
             if (dev is not null) yield return $"npm run {dev}  (necesita node_modules: npm install)";
         }
-        if (rootFiles.Contains("manage.py")) yield return "python manage.py runserver 8000  (Django)";
+        if (rootFiles.Contains("manage.py")) yield return "python manage.py runserver {port}  (Django)";
         else if (counts.ContainsKey("Python") && (rootFiles.Contains("app.py") || rootFiles.Contains("main.py")))
-            yield return "python app.py  (o: python -m flask run --port 8000 / uvicorn main:app --port 8000)";
+            yield return "python app.py  (o: python -m flask run --port {port} / uvicorn main:app --port {port})";
         if (rootFiles.Contains("go.mod")) yield return "go run .";
         if (rootFiles.Any(f => f.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))) yield return "dotnet run";
         if (!counts.ContainsKey("PHP") && counts.ContainsKey("HTML") && !rootFiles.Contains("package.json"))
-            yield return "python -m http.server 8000  (sitio estático)";
+            yield return "python -m http.server {port} --bind 127.0.0.1  (sitio estático)";
     }
 
     private static string? Locate(string exe)

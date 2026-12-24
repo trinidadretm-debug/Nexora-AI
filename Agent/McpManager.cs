@@ -174,11 +174,16 @@ public sealed class McpManager : IToolExecutor, IAsyncDisposable
         try
         {
             var path = Path.Combine(AppStateStore.DataDirectory, "playwright-mcp.json");
-            File.WriteAllText(path, JsonSerializer.Serialize(new
+            // Opción desconocida para Chrome (la ignora); su valor contiene el texto exacto que Playwright comprueba.
+            var launch = new Dictionary<string, object> { ["args"] = new[] { "--nexora-marker=--disable-blink-features" } };
+            // El mismo navegador que el usuario tiene como predeterminado, salvo que haya elegido otro en mcp.json.
+            if (!args.Any(a => a.StartsWith("--browser", StringComparison.OrdinalIgnoreCase) || a.StartsWith("--executable-path", StringComparison.OrdinalIgnoreCase))
+                && DefaultBrowser.LaunchOptions(DefaultBrowser.ExecutablePath()) is { } preferred)
             {
-                // Opción desconocida para Chrome (la ignora); su valor contiene el texto exacto que Playwright comprueba.
-                browser = new { launchOptions = new { args = new[] { "--nexora-marker=--disable-blink-features" } } }
-            }, JsonOptions));
+                if (preferred.Channel is { } channel) launch["channel"] = channel;
+                if (preferred.Path is { } executable) launch["executablePath"] = executable;
+            }
+            File.WriteAllText(path, JsonSerializer.Serialize(new { browser = new { launchOptions = launch } }, JsonOptions));
             return new McpServerConfig
             {
                 Name = config.Name, Command = config.Command, Env = config.Env, Url = config.Url, Headers = config.Headers,
@@ -311,7 +316,8 @@ public sealed class McpManager : IToolExecutor, IAsyncDisposable
 
         string text;
         bool isError;
-        try { (text, isError) = await server.Client.CallToolAsync(tool.Name, args.RootElement, cancellationToken); }
+        IReadOnlyList<(string Mime, string Data)> images = [];
+        try { (text, isError, images) = await server.Client.CallToolAsync(tool.Name, args.RootElement, cancellationToken); }
         catch (Exception error) when ((error is InvalidOperationException or IOException or TimeoutException or HttpRequestException or JsonException) && !cancellationToken.IsCancellationRequested)
         {
             // Error JSON-RPC (p. ej. argumentos que no cumplen el esquema) o servidor caído.
@@ -325,8 +331,22 @@ public sealed class McpManager : IToolExecutor, IAsyncDisposable
             && Regex.IsMatch(output, @"does not match any elements|not found in the current page snapshot|Ref\s+\S+\s+not found|strict mode violation", RegexOptions.IgnoreCase))
             output += "\n\nSugerencia: no adivines selectores. Llama a browser_snapshot y usa el valor ref exacto (por ejemplo e12) "
                 + "del elemento tal como aparece en la instantánea. Si el elemento no aparece, la página no lo contiene.";
-        return new ToolExecution(isError ? "Error MCP: " + output : output, Failed: isError,
+        var saved = SaveImages(images);
+        return new ToolExecution(isError ? "Error MCP: " + output : output, Failed: isError, Images: saved.Count > 0 ? saved : null,
             Changed: !IsReadOnly(tool.Name) && Regex.IsMatch(tool.Name, "write|edit|create|move|delete|patch", RegexOptions.IgnoreCase) && server.Name.Contains("file", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Guarda las imágenes devueltas por el servidor (p. ej. browser_take_screenshot) para que el modelo las vea.</summary>
+    internal static List<string> SaveImages(IReadOnlyList<(string Mime, string Data)> images)
+    {
+        var saved = new List<string>();
+        foreach (var (mime, data) in images)
+        {
+            if (CaptureStore.ExtensionOf(mime) is not { } extension) continue;
+            try { saved.Add(CaptureStore.Save(Convert.FromBase64String(data), extension)); }
+            catch (Exception error) when (error is FormatException or IOException or InvalidDataException or UnauthorizedAccessException) { }
+        }
+        return saved;
     }
 
     private static bool IsReadOnly(string tool) =>

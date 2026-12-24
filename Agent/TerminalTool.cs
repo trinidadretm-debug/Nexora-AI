@@ -77,16 +77,14 @@ public sealed partial class TerminalTool : IToolExecutor
         return candidates.Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    /// <summary>Texto para la descripción de las herramientas: qué hay disponible y cómo arrancar MySQL de XAMPP.</summary>
+    /// <summary>Texto para la descripción de las herramientas: qué hay disponible y cómo usar MySQL sin tocar el del usuario.</summary>
     internal static string ToolHint
     {
         get
         {
             var mysqlBin = ExtraToolPaths.FirstOrDefault(p => File.Exists(Path.Combine(p, "mysql.exe")));
             if (mysqlBin is null) return string.Empty;
-            var ini = Path.Combine(mysqlBin, "my.ini");
-            var start = File.Exists(ini) ? $"mysqld --defaults-file=\"{ini}\" --standalone" : "mysqld --console";
-            return $" mysql y mysqld están disponibles ({mysqlBin}). El servidor MySQL debe estar en marcha antes de usar mysql: si no responde, arráncalo con server_start {{\"command\":\"{start.Replace("\"", "\\\"")}\",\"port\":3306}}. " +
+            return $" El cliente mysql está disponible ({mysqlBin}). Para pruebas arranca antes lab_start: mysql -u root apuntará al laboratorio. No uses el MySQL del usuario (puerto 3306) salvo que lo pida. " +
                    "Para importar un .sql usa cmd. Si el script no crea la base (no tiene CREATE DATABASE/USE), créala primero con el nombre que usa la configuración del proyecto (DB_NAME, dbname=…): " +
                    "mysql -u root -e \"CREATE DATABASE IF NOT EXISTS nombre CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci\" y luego mysql -u root --default-character-set=utf8mb4 nombre < archivo.sql " +
                    "(sin --default-character-set=utf8mb4 las tildes y la ñ se guardan como ??; PowerShell no admite <, usa shell cmd sin envolver en cmd /c). " +
@@ -186,6 +184,7 @@ public sealed partial class TerminalTool : IToolExecutor
             var missing = ExtraToolPaths.Where(dir => !current.Split(';').Contains(dir, StringComparer.OrdinalIgnoreCase));
             start.Environment["PATH"] = string.Join(';', missing.Append(current));
         }
+        ServerTool.ApplyLab(start.Environment, directory);
         switch (shell)
         {
             case "cmd":

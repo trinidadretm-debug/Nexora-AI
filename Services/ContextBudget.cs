@@ -82,7 +82,7 @@ internal static partial class ContextBudget
     private static readonly HashSet<string> Optional = new(StringComparer.Ordinal)
     {
         "fs_read_many", "code_outline", "code_find_symbol", "git_inspect", "view_image", "fs_manage", "web_search", "web_fetch",
-        "http_request", "todo_write", "ask_user", "skill_load", "workspace_multi_edit"
+        "http_request", "ask_user", "skill_load", "workspace_multi_edit", "app_install", "file_download", "panel_browser", "image_generate", "lab_start", "lab_sql"
     };
 
     private static bool IsMcp(JsonElement definition) => NameOf(definition).StartsWith("mcp__", StringComparison.Ordinal);

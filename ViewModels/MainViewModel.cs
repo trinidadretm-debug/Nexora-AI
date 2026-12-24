@@ -44,6 +44,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private AppState _state = new();
     private bool _initialized;
 
+    /// <summary>Herramienta del navegador integrado; la página le entrega su WebView2 al cargarse.</summary>
+    public BrowserTools BrowserTools { get; } = new();
+
     public MainViewModel()
     {
         _dispatcher = DispatcherQueue.GetForCurrentThread();
@@ -52,8 +55,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _tools = new AgentToolService(_desktop);
         _tools.Extensions.Add(new FileSearchTools());
         _tools.Extensions.Add(new CodeTools());
+        _tools.Extensions.Add(new DesktopTools(_desktop));
         _tools.Extensions.Add(new SessionTools(AskAsync));
         _tools.Extensions.Add(new WebTools());
+        _tools.Extensions.Add(BrowserTools);
+        _tools.Extensions.Add(new InstallTools());
+        _tools.Extensions.Add(new ImageTools());
         _tools.Extensions.Add(new ProjectInspector());
         _tools.Extensions.Add(_terminal);
         _tools.Extensions.Add(_servers);

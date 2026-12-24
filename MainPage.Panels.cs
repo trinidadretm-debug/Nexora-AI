@@ -29,6 +29,7 @@ public sealed partial class MainPage
             if (e.PropertyName == nameof(ViewModel.ThemeName)) { SelectInspector(_inspectorIndex); if (_fileRoots.Count > 0) LoadFileTree(force: true); if (_previewFile is { } shown) ShowFilePreview(shown); }
         };
         SelectInspector(4);
+        ViewModel.BrowserTools.Page = new PanelBrowser(this);
     }
 
     // ------------------------------------------------------------ Barra de iconos
@@ -141,6 +142,7 @@ public sealed partial class MainPage
             // Perfil propio en la carpeta de datos (la carpeta de instalación puede no ser escribible).
             Environment.SetEnvironmentVariable("WEBVIEW2_USER_DATA_FOLDER", Path.Combine(Services.AppStateStore.DataDirectory, "webview"));
             await Browser.EnsureCoreWebView2Async();
+            await Browser.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(NexoraAI.Agent.BrowserTools.ErrorCollector);
             _browserReady = true;
             Browser.CoreWebView2.HistoryChanged += (_, _) => UpdateBrowserButtons();
             Browser.CoreWebView2.SourceChanged += (_, _) => BrowserAddress.Text = Browser.CoreWebView2.Source;

@@ -17,7 +17,7 @@ public sealed class WebTools : IToolExecutor
     private const string SearchHost = "html.duckduckgo.com";
     /// <summary>Sitios que el usuario ya autorizó en esta sesión de la aplicación.</summary>
     private readonly ConcurrentDictionary<string, bool> _approved = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly HttpClient Public = CreateClient(IsPublic, "la dirección pertenece a una red privada");
+    internal static readonly HttpClient Public = CreateClient(IsPublic, "la dirección pertenece a una red privada");
     private static readonly HttpClient Local = CreateClient(IPAddress.IsLoopback, "la dirección no es de este equipo");
 
     public IEnumerable<JsonElement> GetDefinitions(AppState state)

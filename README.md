@@ -8,9 +8,15 @@ Aplicación de escritorio 100 % nativa para Windows 11 (C# / WinUI 3 / Windows A
 
 ### Una tarea completa
 
-El agente lleva su lista de pasos, edita, comprueba el resultado y permite deshacer toda la ejecución.
+El agente dice qué va a hacer, marca cada paso, levanta la web y la prueba en el navegador integrado.
 
 ![Tarea completada](docs/capturas/tarea-completada.png)
+
+### Laboratorio de pruebas con MySQL
+
+Cada proyecto puede tener su propio MySQL, aislado del tuyo y en un puerto libre desde el 9000.
+
+![Laboratorio con MySQL](docs/capturas/laboratorio-mysql.png)
 
 ### Preguntas con opciones
 
@@ -57,12 +63,18 @@ Tú decides qué puede usar: terminal, navegador, escritorio, subagentes e Inter
 - **Edición:** `workspace_edit_file` y `workspace_multi_edit` (varios cambios en una llamada, todo o nada, con `replace_all`), y `fs_manage` para mover, copiar, crear carpetas o enviar a la Papelera.
 - **Navegación del código:** `fs_glob`, `fs_read_many`, `fs_regex_search`, `code_outline` (clases y funciones), `code_find_symbol` (definición y usos) y `git_inspect` (status, diff, log, show y blame, solo lectura).
 - **Internet y APIs:** `web_search` (DuckDuckGo, sin clave), `web_fetch` (solo direcciones públicas) y `http_request` (solo `localhost`). Fuera de Acceso total se pide permiso la primera vez que se visita cada sitio. Se desactivan en **MCP + Guardrails**.
-- **Forma de trabajar:** `todo_write` (lista de pasos visible), `ask_user` (pregunta con opciones), `view_image` (imágenes del proyecto, con modelos de visión) y `skill_load` (guías `SKILL.md` en `.nexora/skills`, `.claude/skills`, `.agents/skills` o `%LOCALAPPDATA%\NexoraAI\skills`).
+- **Forma de trabajar:** `todo_write` (tarjeta de tareas: el agente dice qué va a hacer y marca cada paso; si intenta terminar con pasos abiertos, recibe un aviso), `ask_user` (pregunta con opciones), `view_image` (imágenes del proyecto, con modelos de visión) y `skill_load` (guías `SKILL.md` en `.nexora/skills`, `.claude/skills`, `.agents/skills` o `%LOCALAPPDATA%\NexoraAI\skills`).
 - **Normas del proyecto:** `AGENTS.md`, `CLAUDE.md`, `.nexora/rules.md`, `.github/copilot-instructions.md` y `.cursorrules` se añaden al contexto. Un `AGENTS.md` en `%LOCALAPPDATA%\NexoraAI` vale para todos los proyectos.
 - Cada tarea conserva su carpeta. El inspector muestra el último resultado y permite abrir el registro de ejecución en SQLite. Las conversaciones existentes sin carpeta deben vincularse desde **Abrir espacio de trabajo**.
 - Si una ejecución se pausa o se interrumpe, **Reanudar ejecución** usa el mismo espacio de trabajo, modelo y permisos. Un paso interrumpido se marca como incierto para que el agente compruebe el estado antes de repetirlo. Cerrar la app detiene el proceso del agente.
 - Tras editar, el motor busca una comprobación satisfactoria. El registro distingue cambios verificados, pendientes e interrumpidos y conserva los códigos de salida observados.
-- Control del escritorio con Windows UI Automation por ventana. El agente puede enumerar ventanas, observar controles, activarlos y escribir con permiso. La captura y el clic por coordenadas siguen disponibles en el panel manual.
+- **Control del PC** (se activa en **MCP + Guardrails → Control gráfico de Windows**): `computer_screenshot` (captura que el modelo analiza, con zoom para apuntar con precisión; necesita visión), `computer_mouse` (clic, doble clic, arrastrar, rueda, con un puntero propio azul «Nexora» que señala el punto antes de actuar y devuelve tu ratón a su sitio), `computer_keyboard` (escribir o pulsar teclas en cualquier app), `computer_open` (programas, archivos y webs) y controles por UI Automation. Cada acción pide confirmación, salvo en Acceso total con **Escritorio sin confirmaciones**. También funciona en consolas, donde Guardrails sigue revisando los comandos. No escribe contraseñas y no puede accionar la ventana de Nexora. Las webs se abren en el navegador predeterminado de Windows.
+- **Navegador integrado:** `panel_browser` abre, lee, pulsa, rellena y captura páginas en el panel derecho de Nexora, y muestra los errores de la página. No necesita Node.js.
+- **Imágenes para el proyecto:** `image_generate` crea ilustraciones, fondos o portadas con un generador de este equipo y las guarda en el proyecto. Reconoce LlamaDesk (Configuración → Imágenes), servidores con `/v1/images/generations` (LocalAI, sd-server) y Automatic1111/Forge; si ninguno responde, no aparece.
+- **Conseguir lo que falta:** `app_install` busca e instala programas con winget y `file_download` descarga archivos https al proyecto con su huella SHA-256. Piden confirmación, salvo en **Acceso total sin confirmaciones**.
+- **Laboratorio de pruebas con MySQL:** `lab_start` arranca un MySQL/MariaDB propio de cada proyecto y `lab_sql` lo consulta. Usa datos y puerto aparte, solo se abre a este equipo y no toca el MySQL que ya tengas en el 3306. Aprovecha el programa de XAMPP, Laragon, WAMP, MySQL o MariaDB; si no hay ninguno, descarga MariaDB portátil de mariadb.org y comprueba su huella. Puede importar un `.sql` y pasa la conexión a consolas, comprobaciones y servidores en `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD` y `DATABASE_URL`. Aísla la base de datos, no los programas: el código del proyecto se ejecuta con tus permisos.
+- **Puertos sin choques:** con `{port}` en el comando, Nexora elige un puerto libre de 4 cifras desde el 9000 y evita los habituales (9000, 9090, 9200…).
+- **Probar el trabajo:** `server_start` levanta el servidor del proyecto, `server_logs` lee sus errores y `server_stop` lo detiene. Con **Control de navegador**, Playwright usa tu navegador predeterminado (Chrome, Edge u otro Chromium) y el modelo ve sus capturas.
 - Modos de permiso: lectura, asistido (confirmación por edición o comprobación), autónomo (ediciones directas, con aprobación para ejecutar código del proyecto) y acceso total. Con Guardrails activos, acceso total solicita confirmación para cada comando de terminal y comprobación que ejecute código.
 - Cada llamada a un servidor MCP solicita confirmación porque el cliente no puede determinar de forma fiable si una herramienta externa modifica datos o servicios.
 - Límites de tamaño, restricciones de extensión de texto, bloqueo de nombres/rutas de credenciales, rechazo de enlaces simbólicos internos, límite de rondas de herramientas y cancelación.
@@ -100,7 +112,7 @@ Abre **Configuración → Proveedores**, elige el servicio y pega su clave API s
 ## Límites actuales y siguientes fases
 
 1. **Aislamiento de procesos:** ejecutar compilaciones en un entorno con permisos de archivos y red limitados. El ejecutor actual tiene una lista fija, tiempo máximo y salida limitada. Las comprobaciones aprobadas se ejecutan con los permisos del usuario de Windows.
-2. **Control de escritorio de producción:** OCR y Computer Vision, Windows Graphics Capture, coordenadas DPI-aware/múltiples monitores, panel de consentimiento persistente y verificación visual posterior. UI Automation y GDI cubren la primera base funcional.
+2. **Control de escritorio de producción:** OCR para modelos sin visión, Windows Graphics Capture y permisos por aplicación.
 3. **Edición revisable:** añadir deshacer desde la interfaz, parches de varios archivos y una vista que agrupe los cambios de la ejecución.
 4. **Agentes de navegador:** Playwright con perfiles aislados, gestión de descargas y confirmación antes de enviar formularios o efectuar acciones externas.
 5. **Proveedores y protocolos:** adaptadores nativos OpenAI/Anthropic/Gemini/local, selector de capacidades, streaming/tool compatibility y MCP con lista explícita de servidores y permisos por herramienta.

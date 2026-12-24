@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using NexoraAI.Agent;
+using NexoraAI.ComputerUse;
 using NexoraAI.Services;
 
 /// <summary>Herramientas de agente de código: edición múltiple, glob, símbolos, archivos, Git, web, imágenes, tareas y guías.</summary>
@@ -142,6 +143,8 @@ internal static class AgentToolChecks
         var todo = await Call("todo_write", new { items = new[] { new { text = "Leer", status = "completed" }, new { text = "Editar", status = "in_progress" }, new { text = "Probar", status = "pending" } } });
         require(todo.Text.Contains("☑ Leer") && todo.Text.Contains("▶ Editar") && todo.Summary == "Tareas 1/3 · Editar", "todo_write muestra el avance");
         var answered = await Call("ask_user", new { question = "¿Base de datos?", options = new[] { "PostgreSQL", "SQLite" } });
+        var titled = await Call("todo_write", new { intro = "Voy a corregir\nla suma.", items = new[] { new { text = "Editar", status = "in_progress" } } });
+        require(titled.Text.StartsWith("Voy a corregir la suma.") && titled.Text.Contains("▶ Editar"), "todo_write incluye la frase inicial en una sola línea");
         reply = null;
         var skipped = await Call("ask_user", new { question = "¿Color?" });
         require(answered.Text.EndsWith("PostgreSQL") && questions[0] == "¿Base de datos?|PostgreSQL,SQLite" && skipped.Text.Contains("opción más razonable"), "ask_user devuelve la respuesta o deja decidir al agente");
@@ -156,7 +159,126 @@ internal static class AgentToolChecks
         require(reader2.Contains("code_outline") && !reader2.Contains("fs_manage") && !reader2.Contains("http_request") && !reader2.Contains("workspace_multi_edit")
             && !Names(offline).Any(n => n.StartsWith("web_") || n == "http_request") && !Names(child).Contains("ask_user"), "los permisos y las capacidades filtran las herramientas nuevas");
         var small = ContextBudget.Fit(new TaskConversation(), native.GetToolDefinitions(state), 8_192, "objetivo").Tools.Select(d => d.GetProperty("function").GetProperty("name").GetString()).ToList();
-        require(small.Contains("workspace_edit_file") && small.Contains("fs_glob") && !small.Contains("web_search"), "con un contexto pequeño las herramientas de apoyo dejan sitio al historial");
+        require(small.Contains("workspace_edit_file") && small.Contains("fs_glob") && small.Contains("todo_write") && !small.Contains("web_search"), "con un contexto pequeño las herramientas de apoyo dejan sitio al historial");
+
+        // ---------- Control del PC (sin tocar el escritorio)
+        native.Extensions.Add(new DesktopTools(native.Desktop));
+        bool Offers(AppState s) => native.GetToolDefinitions(s).Any(d => d.GetRawText().Contains("computer_mouse"));
+        var pc = Settings("full");
+        pc.ComputerUseEnabled = true;
+        var reader = Settings("safe");
+        reader.ComputerUseEnabled = true;
+        require(Offers(pc) && !Offers(state) && !Offers(reader) && (await Call("computer_open", new { target = "notepad" })).Failed, "el control del PC solo existe si el usuario lo activa y no en modo lectura");
+        string Target(string value) { try { return DesktopTools.ResolveTarget(value, project); } catch (InvalidOperationException error) { return "Error: " + error.Message; } }
+        File.WriteAllText(Path.Combine(project, "arranca.bat"), "echo");
+        File.WriteAllText(Path.Combine(project, "nota.txt"), "nota");
+        require(Target("cmd") == "cmd" && Target("https://example.com") == "https://example.com/" && Target("nota.txt").StartsWith(project)
+            && new[] { "javascript:alert(1)", "\\\\srv\\x.exe", "arranca.bat", "notepad & calc", "..\\..\\fuera.txt", "" }.All(bad => Target(bad).StartsWith("Error")), "computer_open acepta programas, archivos y webs, y rechaza scripts, rutas de red y argumentos");
+        require((await Call("computer_mouse", new { action = "click", x = 1, y = 1 }, pc)).Text.Contains("computer_screenshot"), "no se puede pulsar sin haber mirado antes la pantalla");
+        var combos = DesktopAutomationService.ParseKeys("ctrl+s alt+f4");
+        var unknownKey = false;
+        try { DesktopAutomationService.ParseKeys("ctrl+nada"); } catch (InvalidOperationException) { unknownKey = true; }
+        require(combos.Count == 2 && combos[0].SequenceEqual(new ushort[] { 0x11, 0x53 }) && combos[1].SequenceEqual(new ushort[] { 0x12, 0x73 }) && unknownKey, "las combinaciones de teclas se interpretan bien");
+        require(!AgentEngine.AutoApproves(pc, "Confirmar ratón en el escritorio") && AgentEngine.AutoApproves(pc, "Ejecutar comando"), "el escritorio pide confirmación aunque el resto vaya sin ella");
+        pc.DesktopAutoApprove = true;
+        require(AgentEngine.AutoApproves(pc, "Confirmar ratón en el escritorio") && !AgentEngine.AutoApproves(pc, "guardrail:x"), "el escritorio sin confirmaciones conserva Guardrails");
+        require(DefaultBrowser.PathOf("\"C:\\A b\\brave.exe\" --x %1") == "C:\\A b\\brave.exe" && DefaultBrowser.LaunchOptions("C:\\x\\msedge.exe")?.Channel == "msedge"
+            && DefaultBrowser.LaunchOptions("C:\\x\\brave.exe")?.Path == "C:\\x\\brave.exe" && DefaultBrowser.LaunchOptions("C:\\x\\firefox.exe") is null && DefaultBrowser.LaunchOptions(null) is null, "Playwright usa el navegador predeterminado compatible");
+        const string pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        var pictures = McpManager.SaveImages([("image/png", pixel), ("image/svg+xml", pixel), ("image/png", "no es base64")]);
+        require(pictures.Count == 1 && File.ReadAllBytes(pictures[0]).SequenceEqual(Convert.FromBase64String(pixel)), "las capturas del navegador se guardan para que el modelo las vea");
+        File.Delete(pictures[0]);
+        if (Environment.GetEnvironmentVariable("NEXORA_LIVE_DESKTOP_TEST") == "1") await LiveDesktopAsync(dir, native, pc, require);
+
+        // ---------- Navegador integrado, instalación y descargas
+        var browser = new BrowserTools();
+        native.Extensions.AddRange([browser, new InstallTools()]);
+        require(!native.GetToolDefinitions(state).Any(d => d.GetRawText().Contains("panel_browser")), "sin panel no se ofrece el navegador integrado");
+        var panel = new FakePage();
+        browser.Page = panel;
+        asked.Clear();
+        var localPage = await Call("panel_browser", new { action = "open", url = "http://localhost:3000/" });
+        var localClick = await Call("panel_browser", new { action = "click", @ref = 1 });
+        require(localPage.Text.Contains("[1] button «Enviar»") && localPage.Text.Contains("x is not defined") && localClick.Text.StartsWith("Hecho") && asked.Count == 0, "el navegador integrado prueba la web local sin pedir permisos");
+        await Call("panel_browser", new { action = "open", url = "https://example.com/" });
+        panel.Password = true;
+        var passwordFill = await Call("panel_browser", new { action = "fill", @ref = 1, text = "x" });
+        panel.Password = false;
+        await Call("panel_browser", new { action = "click", @ref = 1 });
+        require(asked.Select(a => a.Title).SequenceEqual(["Consultar Internet", "Actuar en una página web"]) && passwordFill.Text.Contains("contraseña"), "en webs externas pide permiso para abrir y para actuar, y no rellena contraseñas");
+        var askedBefore = asked.Count;
+        require((await Call("panel_browser", new { action = "open", url = "file:///c:/x" })).Failed && (await Call("app_install", new { action = "install", id = "a & calc" })).Failed
+            && (await Call("file_download", new { url = "http://example.com/a.zip", path = "a.zip" })).Failed && (await Call("file_download", new { url = "https://example.com/a", path = "../a" })).Failed
+            && (await Call("file_download", new { url = "https://example.com/a", path = "nota.txt" })).Failed && asked.Count == askedBefore, "rechaza direcciones, ids y destinos no válidos antes de preguntar");
+        require((await Call("file_download", new { url = "https://localhost/a", path = "privado.bin" })).Text.Contains("red privada") && !File.Exists(Path.Combine(project, "privado.bin")), "las descargas no alcanzan la red privada");
+        approve = false;
+        require((await Call("app_install", new { action = "install", id = "jqlang.jq" })).Text.Contains("rechazó"), "no se instala nada sin permiso");
+        approve = true;
+        require(InstallTools.Clean("   - \r   \\ \r  ██▒▒  1 MB / 2 MB\r\nInstalado correctamente") == "Instalado correctamente", "la salida de winget se limpia de barras de progreso");
+
+        // ---------- Imágenes generadas en este equipo
+        foreach (var kind in new[] { "llamadesk", "openai", "a1111" })
+        {
+            var imagePort = FreePort();
+            using var generator = new HttpListener();
+            generator.Prefixes.Add($"http://127.0.0.1:{imagePort}/");
+            generator.Start();
+            var received = new List<string>();
+            _ = Task.Run(async () =>
+            {
+                while (generator.IsListening)
+                {
+                    HttpListenerContext context;
+                    try { context = await generator.GetContextAsync(); } catch (Exception) { return; }
+                    using var bodyReader = new StreamReader(context.Request.InputStream);
+                    var body = await bodyReader.ReadToEndAsync();
+                    var path = context.Request.Url!.AbsolutePath;
+                    lock (received) received.Add(path + " " + body);
+                    var (code, answer) = (kind, path) switch
+                    {
+                        ("llamadesk", "/mcp") => (200, body.Contains("tools/list") ? """{"result":{"tools":[{"name":"crear_imagen"}]}}""" : $$$"""{"result":{"content":[{"type":"text","text":"ok"},{"type":"image","data":"{{{pixel}}}","mimeType":"image/png"}]}}"""),
+                        ("openai", "/v1/images/generations") => body == "{}" ? (400, "{}") : (200, $$$"""{"data":[{"b64_json":"{{{pixel}}}"}]}"""),
+                        ("a1111", "/sdapi/v1/options") => (200, """{"sd_model_checkpoint":"x"}"""),
+                        ("a1111", "/sdapi/v1/txt2img") => (200, $$$"""{"images":["{{{pixel}}}"]}"""),
+                        _ => (404, "{}")
+                    };
+                    context.Response.StatusCode = code;
+                    context.Response.ContentType = "application/json";
+                    context.Response.Close(Encoding.UTF8.GetBytes(answer), false);
+                }
+            });
+            var imageTool = new ImageTools { Fallbacks = [] };
+            var local = Settings("full");
+            local.BaseUrl = $"http://localhost:{imagePort}/v1";
+            Task<ToolExecution> Paint(object paintArgs) => imageTool.ExecuteAsync(new() { Id = "x", Function = new() { Name = "image_generate", Arguments = JsonSerializer.Serialize(paintArgs) } }, local, (_, _) => Task.FromResult(true), CancellationToken.None);
+            var painted = await Paint(new { prompt = "a red fox", path = $"img/{kind}.jpg", width = 700 });
+            var saved = Path.Combine(project, "img", kind + ".png");
+            require(imageTool.GetDefinitions(local).Any() && !painted.Failed && File.Exists(saved) && painted.Images![0] == saved && received.Any(r => r.Contains("a red fox") && r.Contains("640"))
+                && (await Paint(new { prompt = "x", path = $"img/{kind}.png" })).Failed && (await Paint(new { prompt = "x", path = "../fuera.png" })).Failed, $"image_generate crea y guarda imágenes con {kind}");
+        }
+        require(!new ImageTools { Fallbacks = [] }.GetDefinitions(state).Any(), "sin generador local no se ofrece crear imágenes");
+        if (Environment.GetEnvironmentVariable("NEXORA_LIVE_IMAGE_TEST") is { Length: > 0 } output)
+        {
+            var real = Settings("full");
+            real.BaseUrl = "http://localhost:11434/v1";
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var picture = await new ImageTools().ExecuteAsync(new() { Id = "x", Function = new() { Name = "image_generate", Arguments = """{"prompt":"Flat vector illustration of a friendly red fox working on a laptop, dark teal background, soft light","path":"img/zorro.png","width":512,"height":512}""" } }, real, (_, _) => Task.FromResult(true), CancellationToken.None);
+            require(!picture.Failed, $"LlamaDesk genera una imagen real en {watch.Elapsed.TotalSeconds:0} s: {picture.Text}");
+            File.Copy(picture.Images![0], output, true);
+        }
+
+        // ---------- Motor: lista de tareas
+        static string Turn(object message) => JsonSerializer.Serialize(new { choices = new[] { new { message } } });
+        static string Tasks(string status) => Turn(new { content = "", tool_calls = new[] { new { id = Guid.NewGuid().ToString("N"), type = "function", function = new { name = "todo_write",
+            arguments = JsonSerializer.Serialize(new { intro = "Voy a revisarlo.", items = new[] { new { text = "Revisar", status } } }) } } } });
+        var script = new FixtureModel(new Queue<string>([Tasks("in_progress"), Turn(new { content = "Listo." }), Tasks("pending"), Turn(new { content = "Revisado." })]));
+        var work = new TaskConversation { WorkspacePath = project };
+        work.Messages.Add(new() { Content = "Revisa el proyecto." });
+        var workRun = new AgentRun(work.Id, work.Messages[0].Content, RunProfile.From(state));
+        await new AgentEngine(new ChatCompletionClient(new HttpClient(script)), native, journal).ExecuteAsync(workRun, work, state, false,
+            (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
+        require(workRun.Status == "answered" && script.RequestBodies.Count == 4 && script.RequestBodies[0].Contains("todo_write con una frase inicial") && work.Messages.Count(m => m.IsInternal && m.Content.Contains("pasos sin completar: Revisar")) == 1,
+            "el agente recibe la forma de trabajar y recibe un solo aviso si deja pasos abiertos");
 
         // ---------- Motor: normas del proyecto e imágenes
         Put("AGENTS.md", "Usa siempre tabuladores.");
@@ -180,9 +302,103 @@ internal static class AgentToolChecks
         {
             var page = await Call("web_fetch", new { url = "https://example.com/" });
             require(page.Text.Contains("Example Domain"), "web_fetch lee una página real: " + page.Summary);
+            var file = await Call("file_download", new { url = "https://raw.githubusercontent.com/github/gitignore/main/Node.gitignore", path = "bajado/node.txt" });
+            require(!file.Failed && File.Exists(Path.Combine(project, "bajado", "node.txt")), "file_download guarda un archivo real: " + file.Text);
+            var packages = await Call("app_install", new { action = "search", query = "jq" });
+            require(packages.Text.Contains("jqlang.jq"), "app_install encuentra programas con winget");
             var search = await Call("web_search", new { query = "WinUI 3 documentation" });
             require(!search.Failed && search.Text.Contains("http"), "web_search devuelve resultados reales: " + search.Text[..Math.Min(200, search.Text.Length)]);
         }
+    }
+
+    /// <summary>Prueba real: mueve el ratón y escribe en una ventana propia y en una consola durante unos segundos.</summary>
+    private static async Task LiveDesktopAsync(string dir, AgentToolService native, AppState state, Action<bool, string> require)
+    {
+        var result = Path.Combine(dir, "ventana.txt");
+        var typed = Path.Combine(dir, "consola.txt");
+        var titles = new List<string>();
+        Task<ToolExecution> Call(string name, object args) => native.ExecuteAsync(new() { Id = "x", Function = new() { Name = name, Arguments = JsonSerializer.Serialize(args) } }, state,
+            (title, _) => { titles.Add(title); return Task.FromResult(!title.StartsWith("guardrail:")); }, CancellationToken.None);
+        using var window = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!, ["--ventana-prueba", result]) { UseShellExecute = false })!;
+        try
+        {
+            string? id = null;
+            for (var i = 0; i < 40 && id is null; i++)
+            {
+                await Task.Delay(250);
+                using var list = JsonDocument.Parse((await Call("computer_list_windows", new { })).Text);
+                id = list.RootElement.EnumerateArray().FirstOrDefault(w => w.GetProperty("Title").GetString() == "Prueba Nexora") is { ValueKind: JsonValueKind.Object } found ? found.GetProperty("Id").GetString() : null;
+            }
+            require(id is not null, "computer_list_windows encuentra la ventana de prueba");
+            var shot = await Call("computer_screenshot", new { window_id = id });
+            require(shot.Images is { Count: 1 }, "computer_screenshot captura la ventana: " + shot.Text);
+            (int X, int Y) Center(System.Drawing.Color color)
+            {
+                using var image = new System.Drawing.Bitmap(shot.Images![0]);
+                long x = 0, y = 0, n = 0;
+                for (var j = 0; j < image.Height; j += 2)
+                    for (var i = 0; i < image.Width; i += 2)
+                        if (image.GetPixel(i, j) is var p && Math.Abs(p.R - color.R) + Math.Abs(p.G - color.G) + Math.Abs(p.B - color.B) < 40) { x += i; y += j; n++; }
+                return n == 0 ? (-1, -1) : ((int)(x / n), (int)(y / n));
+            }
+            var box = Center(System.Drawing.Color.Yellow);
+            var button = Center(System.Drawing.Color.Lime);
+            require(box.X > 0 && button.X > 0, "la captura muestra el campo y el botón");
+            GetCursorPos(out var mine);
+            var first = await Call("computer_mouse", new { action = "click", x = box.X, y = box.Y });
+            GetCursorPos(out var after);
+            require(Math.Abs(mine.X - after.X) <= 1 && Math.Abs(mine.Y - after.Y) <= 1, $"tras el clic, el ratón del usuario vuelve a su sitio ({mine} → {after}; {first.Text})");
+            var write = await Call("computer_keyboard", new { text = "sobra" });
+            await Call("computer_keyboard", new { keys = "ctrl+a" });
+            await Call("computer_keyboard", new { text = "Añade 3 € ✓" });
+            // Se apunta al botón sobre una ampliación: comprueba la conversión de coordenadas con zoom.
+            var whole = shot;
+            shot = await Call("computer_screenshot", new { zoom = new[] { button.X - 60, button.Y - 25, 120, 50 } });
+            require(shot.Images is { Count: 1 }, "zoom amplía una zona de la captura: " + shot.Text);
+            button = Center(System.Drawing.Color.Lime);
+            File.Delete(whole.Images![0]);
+            var click = await Call("computer_mouse", new { action = "click", x = button.X, y = button.Y });
+            if (Environment.GetEnvironmentVariable("NEXORA_POINTER_SHOT") is { Length: > 0 } picture)
+            {
+                using var screen = new System.Drawing.Bitmap(System.Windows.Forms.SystemInformation.VirtualScreen.Width, System.Windows.Forms.SystemInformation.VirtualScreen.Height);
+                using (var graphics = System.Drawing.Graphics.FromImage(screen)) graphics.CopyFromScreen(System.Windows.Forms.SystemInformation.VirtualScreen.Location, default, screen.Size);
+                window.Refresh();
+                GetWindowRect(window.MainWindowHandle, out var r);
+                using var crop = screen.Clone(new System.Drawing.Rectangle(r.X - System.Windows.Forms.SystemInformation.VirtualScreen.X, r.Y - System.Windows.Forms.SystemInformation.VirtualScreen.Y, r.Width - r.X, r.Height - r.Y), screen.PixelFormat);
+                crop.Save(picture);
+            }
+            for (var i = 0; i < 20 && !File.Exists(result); i++) await Task.Delay(100);
+            require(File.Exists(result) && File.ReadAllText(result) == "Añade 3 € ✓", $"el agente pulsa, escribe y acciona un botón en otra aplicación ({write.Text} / {click.Text})");
+            File.Delete(shot.Images![0]);
+        }
+        finally { if (!window.HasExited) window.Kill(); }
+
+        var opened = await Call("computer_open", new { target = "cmd" });
+        using var console = JsonDocument.Parse(opened.Text);
+        var consoleId = console.RootElement.GetProperty("window_id").GetString();
+        await Call("computer_keyboard", new { window_id = consoleId, text = $"echo hola>\"{typed}\"\n" });
+        for (var i = 0; i < 30 && !File.Exists(typed); i++) await Task.Delay(100);
+        await Call("computer_keyboard", new { window_id = consoleId, text = "rem rd /q " });
+        var blocked = await Call("computer_keyboard", new { window_id = consoleId, text = "/s carpeta" });
+        await Call("computer_keyboard", new { window_id = consoleId, keys = "esc" });
+        await Call("computer_keyboard", new { window_id = consoleId, text = "exit\n" });
+        require(File.Exists(typed) && File.ReadAllText(typed).Trim() == "hola", "el agente abre una consola y ejecuta un comando en ella");
+        require(blocked.Text.Contains("rechazó") && titles.Any(t => t.StartsWith("guardrail:")), "Guardrails revisa la línea completa aunque se escriba en la consola por partes");
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool GetCursorPos(out System.Drawing.Point point);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out System.Drawing.Rectangle rect);
+
+    private sealed class FakePage : IPageBrowser
+    {
+        private Uri? _address;
+        public bool Password { get; set; }
+        public Task<string?> OpenAsync(Uri address, CancellationToken token) { _address = address; return Task.FromResult<string?>(null); }
+        public Task<Uri?> AddressAsync() => Task.FromResult(_address);
+        public Task<byte[]> CaptureAsync(CancellationToken token) => Task.FromResult(new byte[] { 1 });
+        public Task<string> EvaluateAsync(string script, CancellationToken token) => Task.FromResult(
+            script == "document.readyState" ? "\"complete\"" : script.StartsWith("(() =>") ? """{"title":"Prueba","url":"u","text":"Hola","errors":["x is not defined"],"elements":["[1] button «Enviar»"]}"""
+            : script.Contains("password:") ? $$"""{"label":"Enviar","password":{{(Password ? "true" : "false")}}}""" : "\"ok\"");
     }
 
     private static int FreePort()

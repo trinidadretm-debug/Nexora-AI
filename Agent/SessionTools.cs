@@ -15,19 +15,20 @@ public sealed class SessionTools(Func<string, IReadOnlyList<string>, Cancellatio
         // Un subagente resuelve una tarea acotada y no habla con el usuario.
         if (state.SubagentDepth == 0)
         {
-            yield return ToolHelpers.Definition("todo_write", "Lista de pasos de la petición actual, visible para el usuario. Envía siempre la lista completa: créala si hay 3 o más pasos y actualízala al empezar y terminar cada uno. Para las fases de un proyecto nuevo usa plan_add.",
+            yield return ToolHelpers.Definition("todo_write", "Tarjeta de tareas que ve el usuario: qué vas a hacer y el avance de cada paso. Llámala antes que ninguna otra herramienta y cada vez que cambies de paso, siempre con la lista completa y un solo paso in_progress. Para las fases de un proyecto nuevo usa plan_add.",
                 new
                 {
                     type = "object",
                     properties = new
                     {
+                        intro = new { type = "string", description = "Una frase en primera persona con lo que vas a hacer, p. ej. «Voy a corregir el formulario y comprobarlo.»" },
                         items = new
                         {
                             type = "array",
                             items = new
                             {
                                 type = "object",
-                                properties = new { text = new { type = "string" }, status = new { type = "string", @enum = new[] { "pending", "in_progress", "completed" } } },
+                                properties = new { text = new { type = "string", description = "Acción breve, como máximo 7 palabras." }, status = new { type = "string", @enum = new[] { "pending", "in_progress", "completed" } } },
                                 required = new[] { "text", "status" },
                                 additionalProperties = false
                             }
@@ -94,8 +95,10 @@ public sealed class SessionTools(Func<string, IReadOnlyList<string>, Cancellatio
             .Where(step => !string.IsNullOrWhiteSpace(step.Text)).Take(30).ToList();
         if (steps.Count == 0) return new ToolExecution("Error: la lista está vacía.", Failed: true);
         var output = new StringBuilder();
+        var intro = string.Join(' ', (ToolHelpers.GetString(root, "intro") ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (intro.Length > 0) output.AppendLine(intro.Length > 300 ? intro[..300] + "…" : intro);
         foreach (var (text, status) in steps)
-            output.Append(status switch { "completed" => "☑ ", "in_progress" => "▶ ", _ => "☐ " }).AppendLine(text!.Trim());
+            output.Append(status switch { "completed" => "☑ ", "in_progress" => "▶ ", _ => "☐ " }).AppendLine(text!.ReplaceLineEndings(" ").Trim());
         var done = steps.Count(step => step.Status == "completed");
         var current = steps.FirstOrDefault(step => step.Status == "in_progress").Text;
         return new ToolExecution(output.ToString(), Summary: $"Tareas {done}/{steps.Count}" + (current is null ? string.Empty : " · " + current.Trim()));

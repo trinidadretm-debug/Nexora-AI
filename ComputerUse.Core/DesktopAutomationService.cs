@@ -1,5 +1,3 @@
-using System.Drawing;
-using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
@@ -22,7 +20,7 @@ public sealed record DesktopActionResult(bool Succeeded, string Summary, string 
 public sealed record DesktopWindow(string Id, string Title, string Application);
 
 /// <summary>Semantic Windows UI Automation and screenshot services for the desktop.</summary>
-public sealed class DesktopAutomationService
+public sealed partial class DesktopAutomationService
 {
     private readonly object _gate = new();
     private readonly Dictionary<string, AutomationElement> _observed = new(StringComparer.Ordinal);
@@ -41,7 +39,7 @@ public sealed class DesktopAutomationService
             {
                 var current = desktop[i].Current;
                 // Ventanas sin título (auxiliares ocultas, sombras…) no se pueden identificar ni activar con sentido.
-                if (current.NativeWindowHandle == 0 || string.IsNullOrWhiteSpace(current.Name)) continue;
+                if (current.ProcessId == Environment.ProcessId || current.NativeWindowHandle == 0 || string.IsNullOrWhiteSpace(current.Name)) continue;
                 var handle = new IntPtr(current.NativeWindowHandle);
                 var id = handle.ToInt64().ToString("X");
                 found.Add(new DesktopWindow(id, current.Name ?? "Ventana sin título", SafeProcessName(current.ProcessId)));
@@ -57,8 +55,8 @@ public sealed class DesktopAutomationService
     {
         var handle = FindObservedWindow(windowId);
         var before = GetForegroundWindow();
-        var succeeded = await Task.Run(() => SetForegroundWindow(handle), cancellationToken);
-        await Task.Delay(120, cancellationToken);
+        var succeeded = await FocusAsync(handle, cancellationToken);
+        if (succeeded) _lastTarget = handle;
         var after = GetForegroundWindow();
         return new DesktopActionResult(succeeded && after == handle, succeeded && after == handle ? "Ventana activada y verificada." : "Windows no confirmó la activación de la ventana.", before.ToInt64().ToString("X"), after.ToInt64().ToString("X"));
     }
@@ -68,7 +66,7 @@ public sealed class DesktopAutomationService
         if (text.Length > 4_000) throw new ArgumentOutOfRangeException(nameof(text), "El texto supera el límite de 4.000 caracteres.");
         var handle = FindObservedWindow(windowId);
         var before = GetForegroundWindow();
-        if (!await Task.Run(() => SetForegroundWindow(handle), cancellationToken)) throw new InvalidOperationException("Windows no permitió enfocar la ventana seleccionada.");
+        if (!await FocusAsync(handle, cancellationToken)) throw new InvalidOperationException("Windows no permitió enfocar la ventana seleccionada.");
         await Task.Delay(120, cancellationToken);
         if (GetForegroundWindow() != handle) throw new InvalidOperationException("La ventana perdió el foco antes de escribir. No se envió texto.");
         AutomationElement focused;
@@ -89,32 +87,6 @@ public sealed class DesktopAutomationService
         var observedValue = SafeValue(valuePattern);
         var ok = sent == inputs.Count && after == handle && (text.Length == 0 || observedValue.EndsWith(text, StringComparison.Ordinal));
         return new DesktopActionResult(ok, ok ? "Texto enviado y verificado en el campo enfocado." : "No se pudo verificar el texto en el control de destino. No vuelvas a enviarlo sin inspeccionar el campo.", originalValue, observedValue);
-    }
-
-    public async Task<DesktopActionResult> ClickPointAsync(int x, int y, bool rightButton = false, bool doubleClick = false, CancellationToken cancellationToken = default)
-    {
-        var bounds = System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? new System.Drawing.Rectangle(0, 0, 0, 0);
-        if (!bounds.Contains(x, y)) throw new ArgumentOutOfRangeException(nameof(x), "El punto debe estar dentro de la pantalla principal.");
-        var before = await DesktopFingerprintAsync(cancellationToken);
-        var normalizedX = bounds.Width < 2 ? 0 : (int)Math.Round((x - bounds.Left) * 65535d / (bounds.Width - 1));
-        var normalizedY = bounds.Height < 2 ? 0 : (int)Math.Round((y - bounds.Top) * 65535d / (bounds.Height - 1));
-        var buttonDown = rightButton ? 0x0008u : 0x0002u;
-        var buttonUp = rightButton ? 0x0010u : 0x0004u;
-        var inputs = new List<InputEvent>
-        {
-            InputEvent.Mouse((uint)normalizedX, (uint)normalizedY, 0x8001),
-            InputEvent.Mouse((uint)normalizedX, (uint)normalizedY, buttonDown),
-            InputEvent.Mouse((uint)normalizedX, (uint)normalizedY, buttonUp)
-        };
-        if (doubleClick)
-        {
-            inputs.Add(InputEvent.Mouse((uint)normalizedX, (uint)normalizedY, buttonDown));
-            inputs.Add(InputEvent.Mouse((uint)normalizedX, (uint)normalizedY, buttonUp));
-        }
-        var sent = await Task.Run(() => SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<InputEvent>()), cancellationToken);
-        await Task.Delay(200, cancellationToken);
-        var after = await DesktopFingerprintAsync(cancellationToken);
-        return new DesktopActionResult(sent == inputs.Count, sent == inputs.Count ? "Clic enviado a la posición de pantalla indicada." : "Windows no confirmó todos los eventos de clic.", before, after);
     }
 
     public Task<IReadOnlyList<DesktopControl>> ObserveAsync(CancellationToken cancellationToken = default, string? windowId = null) => Task.Run(() =>
@@ -161,18 +133,6 @@ public sealed class DesktopAutomationService
     {
         lock (_gate) return _observedDescriptions.TryGetValue(id, out var control) ? control : null;
     }
-
-    public Task<byte[]> CaptureScreenAsync(CancellationToken cancellationToken = default) => Task.Run(() =>
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var bounds = System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? new System.Drawing.Rectangle(0, 0, 0, 0);
-        if (bounds.Width < 1 || bounds.Height < 1) throw new InvalidOperationException("No se encontró una pantalla activa.");
-        using var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
-        using (var graphics = Graphics.FromImage(bitmap)) graphics.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bitmap.Size, CopyPixelOperation.SourceCopy);
-        using var stream = new MemoryStream();
-        bitmap.Save(stream, ImageFormat.Png);
-        return stream.ToArray();
-    }, cancellationToken);
 
     public async Task<DesktopActionResult> InvokeAsync(string controlId, CancellationToken cancellationToken = default)
     {
@@ -260,6 +220,17 @@ public sealed class DesktopAutomationService
         {
             Type = 1,
             Data = new InputUnion { Keyboard = new KeyboardInput { Scan = value, Flags = 0x0004u | (keyUp ? 0x0002u : 0u) } }
+        };
+        public static InputEvent Key(ushort key, bool keyUp) => new()
+        {
+            Type = 1,
+            // Flechas, Inicio, Supr, Windows…: teclas extendidas.
+            Data = new InputUnion { Keyboard = new KeyboardInput { VirtualKey = key, Flags = (key is >= 0x21 and <= 0x28 or 0x2D or 0x2E or 0x5B ? 0x0001u : 0u) | (keyUp ? 0x0002u : 0u) } }
+        };
+        public static InputEvent Wheel(int delta) => new()
+        {
+            Type = 0,
+            Data = new InputUnion { Mouse = new MouseInput { MouseData = unchecked((uint)delta), Flags = 0x0800u } }
         };
         public static InputEvent Mouse(uint x, uint y, uint flags) => new()
         {

@@ -32,6 +32,13 @@ public sealed partial class RunBlockItem : TimelineItem
     [ObservableProperty] private string _header = "Ejecución autónoma";
     [ObservableProperty] private bool _isRunning;
     [ObservableProperty] private bool _canUndo;
+    /// <summary>Lista de pasos de la ejecución; sigue visible aunque el bloque se pliegue.</summary>
+    [ObservableProperty] private TaskListCard? _tasks;
+
+    partial void OnIsRunningChanged(bool value)
+    {
+        if (!value) Tasks?.Stop();
+    }
 
     /// <summary>Mensaje del usuario que inició la ejecución (guarda el punto de control).</summary>
     public Services.ConversationMessage? StartMessage { get; set; }
@@ -65,6 +72,55 @@ public sealed partial class RunBlockItem : TimelineItem
         var messages = Steps.Count(s => s is AssistantTextStep);
         Header = tools == 0 && messages == 0 ? (Steps.Any(s => s is ThinkStep) ? "Razonamiento del agente" : "Ejecución autónoma")
             : $"{tools} {(tools == 1 ? "llamada" : "llamadas")} a herramientas, {messages} {(messages == 1 ? "mensaje" : "mensajes")}";
+    }
+}
+
+/// <summary>Un paso de la tarjeta de tareas.</summary>
+public sealed partial class TaskLine : ObservableObject
+{
+    [ObservableProperty] private string _text = string.Empty;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsActive), nameof(IsPending))]
+    private bool _isDone;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsActive), nameof(IsPending))]
+    private bool _isCurrent;
+    /// <summary>La ejecución sigue en marcha: solo entonces gira el círculo del paso actual.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsActive), nameof(IsPending))]
+    private bool _isLive;
+
+    public bool IsActive => IsCurrent && IsLive && !IsDone;
+    public bool IsPending => !IsDone && !IsActive;
+}
+
+/// <summary>Tarjeta con lo que va a hacer el agente y el avance de cada paso (todo_write). Se actualiza en el sitio.</summary>
+public sealed partial class TaskListCard : ObservableObject
+{
+    [ObservableProperty] private string _intro = string.Empty;
+    public ObservableCollection<TaskLine> Lines { get; } = [];
+
+    /// <summary>Lee la salida de todo_write: una frase inicial opcional y una línea ☑, ▶ o ☐ por paso.</summary>
+    public void Update(string output, bool live)
+    {
+        var rows = output.Replace("\r\n", "\n").Split('\n').Select(line => line.Trim()).Where(line => line.Length > 0).ToList();
+        var steps = rows.Where(row => row.Length > 2 && row[0] is '☑' or '▶' or '☐').ToList();
+        if (steps.Count == 0) return;
+        if (rows[0] != steps[0]) Intro = rows[0];
+        while (Lines.Count > steps.Count) Lines.RemoveAt(Lines.Count - 1);
+        while (Lines.Count < steps.Count) Lines.Add(new TaskLine());
+        for (var i = 0; i < steps.Count; i++)
+        {
+            Lines[i].Text = steps[i][1..].Trim();
+            Lines[i].IsDone = steps[i][0] == '☑';
+            Lines[i].IsCurrent = steps[i][0] == '▶';
+            Lines[i].IsLive = live;
+        }
+    }
+
+    public void Stop()
+    {
+        foreach (var line in Lines) line.IsLive = false;
     }
 }
 

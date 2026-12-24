@@ -355,13 +355,14 @@ public sealed partial class MainPage : Page, IUiServices
         var availableShells = TerminalTool.AvailableShells;
         var shell = new ComboBox { ItemsSource = availableShells, SelectedItem = availableShells.Contains(s.TerminalShell) ? s.TerminalShell : TerminalTool.DefaultShell, Header = "Shell predeterminado", MinWidth = 180 };
         var browser = Toggle("Control de navegador (Playwright)", "Automatiza Edge/Chrome mediante el servidor MCP @playwright/mcp (requiere Node.js).", s.BrowserEnabled);
-        var computer = Toggle("Control gráfico de Windows (Computer Use)", "UI Automation, captura e inyección de entrada. Cada acción pide confirmación.", s.ComputerUseEnabled);
+        var computer = Toggle("Control gráfico de Windows (Computer Use)", "El agente puede ver la pantalla, abrir programas, usar el ratón y escribir en otras aplicaciones. Las capturas se envían al modelo que uses. Cada acción pide confirmación.", s.ComputerUseEnabled);
         var subagents = Toggle("Subagentes con otros proveedores", "El agente puede delegar tareas a subagentes eligiendo proveedor y modelo (locales sin coste o en la nube con tu clave). En lectura trabajan en paralelo; en edición, de uno en uno con tus mismos permisos. Los proveedores en la nube consumen tu cuota.", s.SubagentsEnabled);
         var web = Toggle("Internet y APIs locales", "El agente puede buscar documentación (DuckDuckGo), leer páginas públicas y probar APIs en localhost. Fuera de Acceso total pide permiso la primera vez que visita cada sitio.", s.WebEnabled);
         var compact = Toggle("Compactación automática de contexto", "Cuando el historial crece, el modelo resume el trabajo antiguo y el hilo sigue con ese resumen. Ahorra tokens y mantiene el hilo en tareas largas.", s.AutoCompact);
         var guard = Toggle("Barreras de seguridad (Guardrails)", "Detecta comandos destructivos (borrados recursivos, git push --force, formateo, Registro…) y pide autorización antes de ejecutarlos. No sustituye el aislamiento de procesos.", s.GuardrailsEnabled);
         var autoApprove = Toggle("Acceso total sin confirmaciones", "En modo Acceso total autoriza solo los comandos, comprobaciones, servidores, herramientas MCP y ediciones de archivos, para tareas largas sin interrupciones. Siguen pidiéndose los comandos que Guardrails marca como peligrosos y las acciones sobre otras aplicaciones del escritorio.", s.FullAutoApprove);
-        foreach (var element in new UIElement[] { mcp.Panel, fs.Panel, terminal.Panel, shell, browser.Panel, computer.Panel, subagents.Panel, web.Panel, compact.Panel, guard.Panel, autoApprove.Panel }) panel.Children.Add(element);
+        var desktopAuto = Toggle("Escritorio sin confirmaciones", "En modo Acceso total, el agente usa el ratón, el teclado y las capturas sin preguntar en cada acción. Actívalo solo mientras lo vigilas: pulsa donde pulsarías tú. No escribe contraseñas ni maneja la ventana de Nexora.", s.DesktopAutoApprove);
+        foreach (var element in new UIElement[] { mcp.Panel, fs.Panel, terminal.Panel, shell, browser.Panel, computer.Panel, subagents.Panel, web.Panel, compact.Panel, guard.Panel, autoApprove.Panel, desktopAuto.Panel }) panel.Children.Add(element);
 
         // ---------- Pestaña 3: Apariencia ----------
         var appearancePanel = new StackPanel { Spacing = 14 };
@@ -567,6 +568,10 @@ public sealed partial class MainPage : Page, IUiServices
             !await ConfirmAsync("Desactivar Guardrails", "Sin Guardrails, el agente podrá ejecutar comandos destructivos (borrados recursivos, git push --force, cambios del Registro) sin pedir autorización en modo Acceso total.", "Desactivar"))
             guard.Switch.IsOn = true;
 
+        if (desktopAuto.Switch.IsOn && !s.DesktopAutoApprove &&
+            !await ConfirmAsync("Escritorio sin confirmaciones", "En Acceso total, el agente podrá pulsar y escribir en cualquier aplicación abierta (correo, navegador, documentos) sin pedir permiso. Un error suyo o un texto engañoso en pantalla puede tener efectos reales.", "Activar"))
+            desktopAuto.Switch.IsOn = false;
+
         s.McpEnabled = mcp.Switch.IsOn;
         s.FileSystemEnabled = fs.Switch.IsOn;
         s.TerminalEnabled = terminal.Switch.IsOn;
@@ -575,6 +580,7 @@ public sealed partial class MainPage : Page, IUiServices
         s.ComputerUseEnabled = computer.Switch.IsOn;
         s.GuardrailsEnabled = guard.Switch.IsOn;
         s.FullAutoApprove = autoApprove.Switch.IsOn;
+        s.DesktopAutoApprove = desktopAuto.Switch.IsOn;
         s.AutoCompact = compact.Switch.IsOn;
         s.SubagentsEnabled = subagents.Switch.IsOn;
         s.WebEnabled = web.Switch.IsOn;

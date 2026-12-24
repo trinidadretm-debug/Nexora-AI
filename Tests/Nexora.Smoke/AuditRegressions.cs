@@ -19,6 +19,7 @@ internal static class AuditRegressions
         await CheckGitAsync(dir, require);
         await CheckSearchAsync(dir, tools, state, require);
         await CheckServersAsync(dir, require);
+        await CheckLabAsync(dir, require);
         await CheckTransferAsync(dir, require);
         require(ToolArguments.ToWorkspaceRelative(@"C:\", @"C:\web\app.css") == @"web\app.css",
             "las rutas absolutas también valen cuando el proyecto es la raíz de una unidad");
@@ -236,6 +237,78 @@ internal static class AuditRegressions
         lock (problems) require(problems.Count == 0 && servers.Active.Count == 0, "detener un servidor no deja consultas sobre un proceso liberado");
         var broken = await Call("server_start", new { command = "node no-existe.cjs", shell = "cmd" });
         require(broken.Failed && broken.Text.StartsWith("Error"), "un servidor que no arranca cuenta como fallo");
+    }
+
+    /// <summary>Laboratorio con MySQL real si el equipo tiene el programa; los datos van siempre a una carpeta propia.</summary>
+    private static async Task CheckLabAsync(string dir, Action<bool, string> require)
+    {
+        var project = Path.Combine(dir, "tienda con espacios");
+        Directory.CreateDirectory(project);
+        using var servers = new ServerTool();
+        var settings = new AppState { WorkspacePath = project, PermissionMode = "full" };
+        var allow = true;
+        var asked = new List<string>();
+        Task<bool> Confirm(string title, string details) { asked.Add(details); return Task.FromResult(allow); }
+        Task<ToolExecution> Call(string name, object args) => servers.ExecuteAsync(new() { Function = new() { Name = name, Arguments = JsonSerializer.Serialize(args) } }, settings, Confirm, CancellationToken.None);
+
+        var ports = Enumerable.Range(0, 20).Select(_ => ServerTool.FreePort()).ToList();
+        require(ports.All(p => p is > 9000 and <= 9999 and not (9090 or 9200 or 9229)) && ports.Distinct().Count() > 5, "los puertos automáticos tienen 4 cifras, desde el 9000, y evitan los habituales");
+        var taken = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Any, ServerTool.FreePort());
+        taken.Start();
+        var busy = ((System.Net.IPEndPoint)taken.LocalEndpoint).Port;
+        require(ServerTool.FreePort(busy) != busy, "un puerto en uso no se reutiliza");
+        taken.Stop();
+
+        File.WriteAllText(Path.Combine(project, "web.cjs"), "require('node:http').createServer((q,r)=>r.end('puerto '+process.env.PORT)).listen({port:+process.argv[2],host:'127.0.0.1'});");
+        var web = await Call("server_start", new { command = "node web.cjs {port}", shell = "cmd" });
+        require(!web.Failed && System.Text.RegularExpressions.Regex.IsMatch(web.Text, @"http://localhost:(9\d{3})/[\s\S]*«puerto \1»"), "server_start elige un puerto libre con {port}: " + web.Summary);
+        await Call("server_stop", new { id = 0 });
+
+        File.WriteAllText(Path.Combine(project, "tienda.sql"), "CREATE TABLE productos (id INT PRIMARY KEY, nombre VARCHAR(50));\nINSERT INTO productos VALUES (1,'Piñata €');\n");
+        allow = false;
+        require((await Call("lab_start", new { })).Text.Contains("rechazó") && servers.Active.Count == 0, "el laboratorio pide permiso antes de arrancar");
+        if (asked[^1].Contains("mariadb.org")) { Console.WriteLine("Aviso: sin MySQL en este equipo; no se prueba el laboratorio real."); return; }
+        allow = true;
+        require((await Call("lab_start", new { import = "../fuera.sql" })).Failed && (await Call("lab_start", new { database = "x`; DROP" })).Failed && servers.Active.Count == 0, "el laboratorio rechaza rutas externas y nombres de base no válidos");
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var lab = await Call("lab_start", new { database = "tienda", import = "tienda.sql" });
+        require(!lab.Failed && lab.Text.Contains("Importado tienda.sql") && servers.Active.Single().Url!.StartsWith("127.0.0.1:9"), $"lab_start crea un MySQL aislado e importa el .sql ({watch.Elapsed.TotalSeconds:N0} s): {lab.Summary}");
+        var where = await Call("lab_sql", new { sql = "SELECT @@port, @@datadir, @@bind_address, nombre FROM productos" });
+        require(where.Text.Contains("Piñata €") && where.Text.Contains("127.0.0.1") && !where.Text.Contains("xampp", StringComparison.OrdinalIgnoreCase), "el laboratorio usa sus propios datos y conserva tildes y símbolos");
+        require((await Call("lab_sql", new { sql = "SELECT * FROM no_existe" })).Failed, "un error de SQL se comunica como fallo");
+        var mark = Path.Combine(project, "ejecutado.txt");
+        await Call("lab_sql", new { sql = $"\\! echo hola > \"{mark}\"\nSELECT 1" });
+        require(!File.Exists(mark), "el SQL no puede ejecutar programas");
+        require((await Call("lab_sql", new { sql = $"SELECT 'x' INTO OUTFILE '{mark.Replace('\\', '/')}'" })).Failed && !File.Exists(mark), "el SQL no puede escribir archivos fuera del laboratorio");
+
+        var terminal = new TerminalTool();
+        var console = await terminal.ExecuteAsync(new() { Function = new() { Name = "terminal_run", Arguments = JsonSerializer.Serialize(new { command = "mysql -u root -N -e \"SELECT CONCAT('P', @@port)\" && echo %DB_PORT%-%DB_DATABASE%", shell = "cmd" }) } }, settings, Confirm, CancellationToken.None);
+        var port = servers.Active.Single().Url!.Split(':')[1];
+        require(console.Text.Contains("P" + port) && console.Text.Contains($"{port}-tienda"), "las consolas del proyecto apuntan al laboratorio");
+        var outside = await terminal.ExecuteAsync(new() { Function = new() { Name = "terminal_run", Arguments = JsonSerializer.Serialize(new { command = "echo [%DB_PORT%]", shell = "cmd" }) } }, new AppState { WorkspacePath = dir, PermissionMode = "full" }, Confirm, CancellationToken.None);
+        require(!outside.Text.Contains(port), "otros proyectos no reciben la conexión del laboratorio");
+
+        File.WriteAllText(Path.Combine(project, "index.php"), "<?php $d=new PDO('mysql:host='.getenv('DB_HOST').';port='.getenv('DB_PORT').';dbname='.getenv('DB_DATABASE').';charset=utf8mb4',getenv('DB_USERNAME'),getenv('DB_PASSWORD')); echo 'Producto: '.$d->query('SELECT nombre FROM productos')->fetchColumn();");
+        if (TerminalTool.ExtraToolPaths.Any(p => File.Exists(Path.Combine(p, "php.exe"))))
+        {
+            var php = await Call("server_start", new { command = "php -S localhost:{port}", shell = "cmd" });
+            require(php.Text.Contains("Producto: Piñata €"), "una web PHP lee la base del laboratorio: " + php.Summary);
+        }
+        watch.Restart();
+        await Call("server_stop", new { id = 0 });
+        require(servers.Active.Count == 0 && (await Call("lab_sql", new { sql = "SELECT 1" })).Failed, $"server_stop apaga el laboratorio ({watch.Elapsed.TotalSeconds:N1} s)");
+        var again = await Call("lab_start", new { });
+        require(!again.Failed && again.Text.Contains("127.0.0.1:" + port) && (await Call("lab_sql", new { sql = "SELECT nombre FROM productos" })).Text.Contains("Piñata"), "los datos y el puerto se conservan al volver a arrancar");
+        require(!(await Call("server_logs", new { id = servers.Active.Single().Id })).Text.Contains("crash recovery", StringComparison.OrdinalIgnoreCase), "el apagado anterior fue ordenado");
+        var clean = await Call("lab_start", new { fresh = true });
+        require(!clean.Failed && (await Call("lab_sql", new { sql = "SELECT nombre FROM productos" })).Failed, "fresh empieza con una base vacía");
+        await Call("server_stop", new { id = 0 });
+        if (Environment.GetEnvironmentVariable("NEXORA_LIVE_WEB_TEST") == "1")
+        {
+            var (url, hash) = await ServerTool.FindDownloadAsync(CancellationToken.None);
+            require(url.Scheme == "https" && url.AbsolutePath.EndsWith("-winx64.zip") && hash.Length == 64, "mariadb.org ofrece la versión portátil: " + url);
+        }
     }
 
     private static async Task CheckTransferAsync(string dir, Action<bool, string> require)

@@ -22,6 +22,10 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
         public StringBuilder Log { get; } = new();
         public int? Port { get; set; }
         public string? Url { get; set; }
+        /// <summary>Proyecto del laboratorio al que pertenece este MySQL; null en los servidores normales.</summary>
+        public string? LabWorkspace { get; init; }
+        /// <summary>Apagado ordenado previo a terminar el proceso.</summary>
+        public Action? Shutdown { get; init; }
         public DateTime Started { get; } = DateTime.Now;
         /// <summary>Tolera un proceso ya liberado: la interfaz puede preguntar mientras otro hilo lo detiene.</summary>
         public bool Running
@@ -47,16 +51,16 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
             yield break;
         var shells = TerminalTool.AvailableShells;
         yield return ToolHelpers.Definition("server_start",
-            "Inicia en segundo plano un servidor de desarrollo que se queda escuchando (por ejemplo `php -S localhost:8000`, `npm run dev`, `python -m http.server 8000`) " +
-            "y espera a que responda. Devuelve el id, la URL y las primeras líneas del log. El servidor sigue activo después de esta llamada: " +
-            "úsalo para probar la app (por ejemplo con el navegador MCP) y deténlo con server_stop cuando ya no haga falta." + TerminalTool.ToolHint,
+            "Inicia en segundo plano un servidor de desarrollo que se queda escuchando (por ejemplo `php -S localhost:{port}`, `npm run dev -- --port {port}`, `python -m http.server {port} --bind 127.0.0.1`) " +
+            "y espera a que responda. Escribe {port} en el comando y Nexora pondrá un puerto libre y poco común del 9000 en adelante (también llega en la variable PORT); usa un puerto fijo solo si el proyecto lo exige. Devuelve el id, la URL y las primeras líneas del log. El servidor sigue activo después de esta llamada: " +
+            "úsalo para probar la app (por ejemplo con el navegador MCP) y deténlo con server_stop cuando ya no haga falta. Si la app necesita MySQL, arranca antes lab_start.",
             new
             {
                 type = "object",
                 properties = new Dictionary<string, object>
                 {
                     ["command"] = new { type = "string", description = "Comando que arranca el servidor; debe escuchar en localhost." },
-                    ["port"] = new { type = "integer", minimum = 1, maximum = 65535, description = "Puerto en el que escuchará; se usa para saber cuándo está listo." },
+                    ["port"] = new { type = "integer", minimum = 1, maximum = 65535, description = "Solo si el puerto es fijo; no hace falta con {port}." },
                     ["path"] = new { type = "string", description = "Ruta de la página a abrir, por ejemplo /index.php (opcional)." },
                     ["working_directory"] = new { type = "string", description = "Carpeta relativa al proyecto (por ejemplo la raíz pública)." },
                     ["shell"] = new { type = "string", @enum = shells, @default = TerminalTool.DefaultShell }
@@ -84,11 +88,12 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
                 required = new[] { "id" },
                 additionalProperties = false
             });
+        foreach (var definition in LabDefinitions()) yield return definition;
         yield return ToolHelpers.Definition("server_list", "Lista los servidores en segundo plano con su estado y URL.",
             new { type = "object", properties = new Dictionary<string, object>(), additionalProperties = false });
     }
 
-    public bool Handles(string toolName) => toolName is "server_start" or "server_logs" or "server_stop" or "server_list";
+    public bool Handles(string toolName) => toolName is "server_start" or "server_logs" or "server_stop" or "server_list" or "lab_start" or "lab_sql";
 
     public async Task<ToolExecution> ExecuteAsync(ChatToolCall call, AppState state, Func<string, string, Task<bool>> confirm, CancellationToken cancellationToken)
     {
@@ -97,6 +102,8 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
         return call.Function.Name switch
         {
             "server_start" => await StartAsync(root, state, confirm, cancellationToken),
+            "lab_start" => await LabStartAsync(root, state, confirm, cancellationToken),
+            "lab_sql" => await LabSqlAsync(root, state, confirm, cancellationToken),
             "server_logs" => ToolHelpers.GetInt(root, "id") is { } logId
                 ? Logs(logId, Math.Clamp(ToolHelpers.GetInt(root, "lines") ?? 60, 1, 400))
                 : "Error: falta id (número del servidor). " + List(),
@@ -113,20 +120,21 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
         var command = ToolHelpers.GetString(root, "command");
         if (string.IsNullOrWhiteSpace(command))
         {
-            var mysql = TerminalTool.ExtraToolPaths.FirstOrDefault(p => File.Exists(Path.Combine(p, "my.ini")));
             return "Error: falta el argumento \"command\". Llama así, por ejemplo:\n" +
-                   "  servidor web PHP: server_start {\"command\":\"php -S localhost:8000\",\"port\":8000}\n" +
-                   (mysql is null ? string.Empty
-                       : $"  MySQL: server_start {{\"command\":\"mysqld --defaults-file=\\\"{Path.Combine(mysql, "my.ini").Replace("\\", "\\\\")}\\\" --standalone\",\"port\":3306}}\n") +
-                   "  Node: server_start {\"command\":\"npm run dev\",\"port\":5173}";
+                   "  servidor web PHP: server_start {\"command\":\"php -S localhost:{port}\"}\n" +
+                   "  Node: server_start {\"command\":\"npm run dev -- --port {port}\"}\n" +
+                   "  MySQL de pruebas: lab_start {}";
         }
         var shell = ToolHelpers.GetString(root, "shell") ?? (TerminalTool.AvailableShells.Contains(state.TerminalShell) ? state.TerminalShell : TerminalTool.DefaultShell);
         if (!TerminalTool.AvailableShells.Contains(shell)) return "Error: shell no válido.";
+        // Puerto automático: libre, de 4 cifras y poco habitual, para no chocar con lo que ya use el equipo.
+        int? assigned = command.Contains("{port}", StringComparison.OrdinalIgnoreCase) ? FreePort(ToolHelpers.GetInt(root, "port") ?? 0) : null;
+        if (assigned is not null) command = command.Replace("{port}", assigned.ToString(), StringComparison.OrdinalIgnoreCase);
         // Se normaliza antes de comprobar y confirmar: el usuario debe aprobar exactamente lo que se va a ejecutar.
         (shell, command, var adjustment) = TerminalTool.NormalizeCommand(shell, command);
         var directory = ToolHelpers.Resolve(state.WorkspacePath, ToolHelpers.GetString(root, "working_directory"));
         if (!Directory.Exists(directory)) return "Error: la carpeta de trabajo no existe.";
-        var port = ToolHelpers.GetInt(root, "port") ?? GuessPort(command);
+        var port = assigned ?? ToolHelpers.GetInt(root, "port") ?? GuessPort(command);
         var path = ToolHelpers.GetString(root, "path") ?? "/";
         if (!path.StartsWith('/')) path = "/" + path;
 
@@ -137,7 +145,7 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
                 return $"Ya hay un servidor #{same.Id} activo en el puerto {port} ({same.Command}). URL: {same.Url}. Reutilízalo o detenlo con server_stop.";
         }
         if (port is { } busy && await IsListeningAsync(busy, cancellationToken))
-            return new ToolExecution($"Error: el puerto {busy} ya está en uso por otro programa. Elige otro puerto.", Failed: true);
+            return new ToolExecution($"Error: el puerto {busy} ya está en uso por otro programa. Usa {{port}} en el comando para que Nexora elija uno libre (por ejemplo {FreePort()}).", Failed: true);
 
         var guardrail = state.GuardrailsEnabled ? Guardrails.Check(command) : null;
         if (guardrail is not null)
@@ -153,6 +161,7 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
 
         var start = TerminalTool.CreateStartInfo(shell, command, directory);
         if (start is null) return "Error: shell no válido.";
+        if (port is not null) start.Environment["PORT"] = port.ToString();
         var process = new Process { StartInfo = start, EnableRaisingEvents = true };
         Entry entry;
         lock (_gate) entry = new Entry { Id = _nextId++, Command = command, Directory = directory, Process = process, Port = port };
@@ -206,7 +215,7 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
         if (entry.Port is { } finalPort)
             entry.Url = finalPort is 3306 or 5432 or 27017 or 6379 ? $"localhost:{finalPort} (base de datos, no HTTP)" : $"http://localhost:{finalPort}{path}";
         var probe = ready && entry.Url?.StartsWith("http", StringComparison.Ordinal) == true
-            ? await ProbePageAsync(entry.Url, cancellationToken)
+            ? await ProbePageAsync(entry.Url, directory, cancellationToken)
             : string.Empty;
         ServersChanged?.Invoke();
         if (ready && entry.Url?.StartsWith("http", StringComparison.Ordinal) == true) ServerReady?.Invoke(entry.Url);
@@ -278,6 +287,7 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
 
     private static void Kill(Entry entry)
     {
+        try { entry.Shutdown?.Invoke(); } catch { }
         try { if (!entry.Process.HasExited) entry.Process.Kill(entireProcessTree: true); } catch { }
         try { entry.Process.Dispose(); } catch { }
     }
@@ -306,7 +316,7 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
     /// Pide la página recién servida y resume lo que responde, para que el modelo vea un error (p. ej. de base de datos)
     /// antes de abrir el navegador o de declarar que funciona.
     /// </summary>
-    private static async Task<string> ProbePageAsync(string url, CancellationToken cancellationToken)
+    private static async Task<string> ProbePageAsync(string url, string directory, CancellationToken cancellationToken)
     {
         try
         {
@@ -319,11 +329,9 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
             // "base de datos" sola puede aparecer en un dashboard normal: exige además una palabra de error.
             if (DatabaseError().IsMatch(body) && ErrorWord().IsMatch(text))
             {
-                var mysqlUp = await IsListeningAsync(3306, cancellationToken);
-                summary += mysqlUp
-                    ? "⚠ La página muestra un error de base de datos y MySQL SÍ responde en el puerto 3306: revisa que exista la base de datos, el usuario y la contraseña que usa la configuración del proyecto, y que las tablas estén importadas.\n"
-                    : "⚠ La página muestra un error de base de datos y MySQL NO responde en el puerto 3306. Arranca MySQL con server_start antes de probar la app" +
-                      (TerminalTool.ToolHint.Length > 0 ? "." + TerminalTool.ToolHint : ".") + "\n";
+                summary += LabFor(directory) is { } lab
+                    ? $"⚠ La página muestra un error de base de datos y el laboratorio está en marcha en el puerto {lab.Port}: revisa que el proyecto lea DB_HOST, DB_PORT, DB_DATABASE, DB_USERNAME y DB_PASSWORD, que use la base {lab.Database} y que las tablas estén importadas.\n"
+                    : "⚠ La página muestra un error de base de datos. Arranca el MySQL de pruebas con lab_start (puede importar el .sql del proyecto) y reinicia este servidor.\n";
             }
             else if ((int)response.StatusCode >= 500 || PhpError().IsMatch(body))
                 summary += "⚠ La página muestra un error del servidor: revisa server_logs y corrige el código antes de dar la prueba por buena.\n";

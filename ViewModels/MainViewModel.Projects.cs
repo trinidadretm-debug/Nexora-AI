@@ -261,7 +261,7 @@ public sealed partial class MainViewModel
                 {
                     var step = CreateToolStep(call.Id, call.Function.Name, call.Function.Arguments);
                     step.IsRunning = false;
-                    block.Steps.Add(step);
+                    if (step.ToolName != "todo_write") block.Steps.Add(step);
                     calls[call.Id] = step;
                 }
             }
@@ -292,7 +292,7 @@ public sealed partial class MainViewModel
         var index = Timeline.IndexOf(block);
         if (index < 0) return;
         Timeline.Insert(index + 1, new AssistantFinalItem(last.Text, time));
-        if (block.Steps.Count == 0) Timeline.Remove(block);
+        if (block.Steps.Count == 0 && block.Tasks is null) Timeline.Remove(block);
     }
 
     private static UserMessageItem CreateUserItem(ConversationMessage message)

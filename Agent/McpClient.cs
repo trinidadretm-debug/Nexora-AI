@@ -381,11 +381,12 @@ public sealed class McpClient : IAsyncDisposable
         return tools;
     }
 
-    public async Task<(string Text, bool IsError)> CallToolAsync(string tool, JsonElement arguments, CancellationToken token)
+    public async Task<(string Text, bool IsError, IReadOnlyList<(string Mime, string Data)> Images)> CallToolAsync(string tool, JsonElement arguments, CancellationToken token)
     {
         var result = await _transport.RequestAsync("tools/call", new { name = tool, arguments }, TimeSpan.FromMinutes(10), token);
         var isError = result.ValueKind == JsonValueKind.Object && result.TryGetProperty("isError", out var e) && e.ValueKind == JsonValueKind.True;
         var text = new StringBuilder();
+        var images = new List<(string, string)>();
         if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
         {
             foreach (var part in content.EnumerateArray())
@@ -394,7 +395,11 @@ public sealed class McpClient : IAsyncDisposable
                 switch (type)
                 {
                     case "text": text.AppendLine(part.GetProperty("text").GetString()); break;
-                    case "image": text.AppendLine($"[imagen {(part.TryGetProperty("mimeType", out var mime) ? mime.GetString() : string.Empty)}]"); break;
+                    case "image":
+                        var mime = part.TryGetProperty("mimeType", out var m) ? m.GetString() ?? string.Empty : string.Empty;
+                        text.AppendLine($"[imagen {mime}]");
+                        if (images.Count < 4 && part.TryGetProperty("data", out var data) && data.GetString() is { Length: > 0 } encoded) images.Add((mime, encoded));
+                        break;
                     case "resource":
                         if (part.TryGetProperty("resource", out var resource) && resource.TryGetProperty("text", out var rt)) text.AppendLine(rt.GetString());
                         else text.AppendLine("[recurso]");
@@ -405,7 +410,7 @@ public sealed class McpClient : IAsyncDisposable
         }
         else if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("structuredContent", out var structured))
             text.Append(structured.GetRawText());
-        return (text.ToString().TrimEnd(), isError);
+        return (text.ToString().TrimEnd(), isError, images);
     }
 
     public ValueTask DisposeAsync() => _transport.DisposeAsync();

@@ -431,7 +431,8 @@ public sealed partial class MainViewModel
                 if (_text is not null) _text.IsStreaming = false;
                 _text = null;
                 var step = CreateToolStep(update.ToolCallId ?? Guid.NewGuid().ToString("N"), update.ToolName ?? "herramienta", update.Arguments);
-                block.Steps.Add(step);
+                // La lista de tareas tiene su propia tarjeta: no se añade una fila por cada actualización.
+                if (step.ToolName != "todo_write") block.Steps.Add(step);
                 _liveTools[step.CallId] = step;
                 Phase = PhaseFor(step);
                 ActivityText = update.Text;
@@ -598,10 +599,18 @@ public sealed partial class MainViewModel
             "web_search" => ($"web> {Arg("query")}", ToolCategory.Read),
             "web_fetch" => ($"web> {Arg("url")}", ToolCategory.Read),
             "http_request" => ($"http> {Arg("method") ?? "GET"} {Arg("url")}", ToolCategory.Execute),
+            "lab_start" => ($"laboratorio> MySQL {Arg("database")} {Arg("import")}".TrimEnd(), ToolCategory.Execute),
+            "lab_sql" => ($"sql> {Arg("sql")}", ToolCategory.Execute),
+            "panel_browser" => ($"navegador> {Arg("action")} {Arg("url")}".TrimEnd(), ToolCategory.Execute),
+            "app_install" => ($"winget> {Arg("action")} {Arg("id") ?? Arg("query")}", ToolCategory.Execute),
+            "file_download" => ($"descarga> {Arg("url")} → {Arg("path")}", ToolCategory.Edit),
+            "image_generate" => ($"imagen> {Arg("path")}", ToolCategory.Edit),
             "todo_write" => ("tareas", ToolCategory.Other),
             "ask_user" => ($"pregunta> {Arg("question")}", ToolCategory.Other),
             "skill_load" => ($"skill> {Arg("name")}", ToolCategory.Read),
             "workspace_write_file" or "workspace_edit_file" or "workspace_multi_edit" => ($"fs:{name.Replace("workspace_", string.Empty)} {{\"path\":\"{Arg("path")}\"}}", ToolCategory.Edit),
+            "computer_screenshot" => ("escritorio> captura", ToolCategory.Read),
+            "computer_open" => ($"escritorio> abrir {Arg("target")}", ToolCategory.Other),
             _ when name.StartsWith("computer_", StringComparison.Ordinal) => ($"desktop:{name["computer_".Length..]} {Compact()}", ToolCategory.Execute),
             _ when name.StartsWith("plan_", StringComparison.Ordinal) => ($"plan:{name["plan_".Length..]} {Compact()}", ToolCategory.Other),
             _ => ($"{name} {Compact()}", ToolCategory.Other)
@@ -630,9 +639,11 @@ public sealed partial class MainViewModel
         step.Summary = message.ToolSummary ?? string.Empty;
         if (step.ToolName == "todo_write")
         {
-            // Solo queda desplegada la última versión de la lista.
-            foreach (var older in block.Steps.OfType<ToolStep>().Where(s => s.ToolName == "todo_write")) older.IsExpanded = false;
-            step.IsExpanded = true;
+            if (message.Content.StartsWith("Error", StringComparison.Ordinal)) return;
+            var tasks = block.Tasks ?? new TaskListCard();
+            tasks.Update(message.Content, block.IsRunning);
+            if (tasks.Lines.Count > 0) block.Tasks = tasks;
+            return;
         }
         step.Failed = message.Content.StartsWith("Error", StringComparison.Ordinal)
             || message.Content.StartsWith("Bloqueado", StringComparison.Ordinal)

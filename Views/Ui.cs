@@ -52,6 +52,8 @@ public static class Ui
     public static Visibility VisibleIfNotNull(object? value) => value is null ? Visibility.Collapsed : Visibility.Visible;
     public static bool Not(bool value) => !value;
 
+    public static Brush TaskBrush(bool active) => active ? Res("SolTextBright") : Res("SolTextMuted");
+
     public static string Percent(double value) => $"{value:0}%";
     public static Brush FileBrush(bool isDirectory) => isDirectory ? Res("SolYellow") : Res("SolCyan");
     public static string AutoSpeakGlyph(bool on) => on ? "" : "";

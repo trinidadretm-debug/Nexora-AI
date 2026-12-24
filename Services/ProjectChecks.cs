@@ -216,6 +216,7 @@ internal static class ProjectChecks
             RedirectStandardError = true,
             CreateNoWindow = true
         };
+        Agent.ServerTool.ApplyLab(start.Environment, workspace);
         if (structuredOutput) start.StandardOutputEncoding = Encoding.UTF8;
         if (check.Tool.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || check.Tool.EndsWith(".bat", StringComparison.OrdinalIgnoreCase))
         {

@@ -56,10 +56,11 @@ public sealed partial class MainViewModel
     }
 
     [RelayCommand]
-    private void StopDevServer(DevServerItem? item)
+    private async Task StopDevServerAsync(DevServerItem? item)
     {
         if (item is null) return;
-        _servers.StopServer(item.Id);
+        // El MySQL del laboratorio se apaga de forma ordenada y puede tardar unos segundos.
+        await Task.Run(() => _servers.StopServer(item.Id));
         RefreshDevServers();
     }
 

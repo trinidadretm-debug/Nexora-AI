@@ -259,6 +259,11 @@ public static class ConfigTransfer
                 state["GuardrailsEnabled"] = true;
                 changes.Add("El archivo desactivaba Guardrails: se mantienen activados.");
             }
+            if (state["DesktopAutoApprove"] is JsonValue desktop && desktop.TryGetValue<bool>(out var unattended) && unattended)
+            {
+                state["DesktopAutoApprove"] = false;
+                changes.Add("El archivo permitía controlar el escritorio sin confirmaciones: se importó desactivado.");
+            }
             File.WriteAllText(statePath, state.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
         }
         return new ImportReview(servers, changes);
