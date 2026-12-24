@@ -9,7 +9,7 @@ using Windows.Storage.Streams;
 namespace NexoraAI.Views;
 
 /// <summary>
-/// Lee en voz alta los mensajes del agente con una voz en línea (Azure, Google Cloud o Gemini) o con las de Windows, que no
+/// Lee en voz alta los mensajes del agente con la voz local gratuita, una en línea (Gemini, Azure o Google Cloud) o las de Windows, que no
 /// necesitan Internet y sirven de respaldo. Una voz en línea que falla descansa un rato: no se reintenta en cada frase. Los textos largos se trocean por frases y la parte siguiente se
 /// prepara mientras suena la actual, para que no haya pausas. Solo suena una lectura a la vez; las demás esperan en cola.
 /// </summary>
@@ -23,9 +23,9 @@ internal static partial class SpeechReader
     private static int _generation;
     private static readonly OnlineVoiceRest Rest = new();
 
-    /// <summary>Configuración del narrador: motor ("auto", "azure", "google", "gemini" o "windows"), claves y voces.</summary>
+    /// <summary>Configuración del narrador: motor ("auto", "local", "gemini", "azure", "google" o "windows"), claves y voces.</summary>
     public sealed record VoiceSettings(string Engine, string GeminiKey, string GeminiVoice, string GoogleKey, string GoogleVoice,
-        string AzureKey = "", string AzureRegion = "", string AzureVoice = AzureSpeech.DefaultVoice, string WindowsVoice = "");
+        string AzureKey = "", string AzureRegion = "", string AzureVoice = AzureSpeech.DefaultVoice, string WindowsVoice = "", string LocalVoice = "mujer");
 
     public static Func<VoiceSettings>? Settings { get; set; }
 
@@ -117,7 +117,9 @@ internal static partial class SpeechReader
 
     private static void Schedule(object owner, string markdown, bool atFront)
     {
-        var chunks = Chunk(ToSpeech(markdown));
+        // La voz local de hombre tarda más: con partes cortas empieza antes y la siguiente llega a tiempo.
+        var shortParts = Settings?.Invoke() is { Engine: "auto" or "local", LocalVoice: "hombre" } settings && LocalSpeech.IsInstalled(LocalSpeech.Find(settings.LocalVoice));
+        var chunks = shortParts ? Chunk(ToSpeech(markdown), 110, 180) : Chunk(ToSpeech(markdown));
         if (chunks.Count == 0) return;
         lock (Pending)
         {
@@ -166,13 +168,14 @@ internal static partial class SpeechReader
         return AudioForAsync(text, Settings?.Invoke() ?? new VoiceSettings("windows", string.Empty, "Kore", string.Empty, GoogleCloudSpeech.DefaultVoice));
     }
 
-    /// <summary>Voz elegida o, si falla, la de Windows. Automático: Azure → Gemini → Google Cloud → Windows, saltando las que no tienen clave.</summary>
+    /// <summary>Voz elegida o, si falla, la de Windows. Automático: local → Gemini → Azure → Google Cloud → Windows, saltando las que no están descargadas o no tienen clave.</summary>
     private static async Task<byte[]> AudioForAsync(string text, VoiceSettings settings)
     {
         string[] engines = settings.Engine switch
         {
-            "auto" => [.. settings.AzureKey.Length > 0 ? new[] { "azure" } : [], .. settings.GeminiKey.Length > 0 ? new[] { "gemini" } : [], .. settings.GoogleKey.Length > 0 ? new[] { "google" } : []],
-            "azure" or "google" or "gemini" => [settings.Engine],
+            "auto" => [.. LocalSpeech.IsInstalled(LocalSpeech.Find(settings.LocalVoice)) ? new[] { "local" } : [], .. settings.GeminiKey.Length > 0 ? new[] { "gemini" } : [],
+                .. settings.AzureKey.Length > 0 ? new[] { "azure" } : [], .. settings.GoogleKey.Length > 0 ? new[] { "google" } : []],
+            "local" or "azure" or "google" or "gemini" => [settings.Engine],
             _ => []
         };
         foreach (var engine in engines)
@@ -188,16 +191,17 @@ internal static partial class SpeechReader
         return await WindowsAudioAsync(text, settings.WindowsVoice);
     }
 
-    private static string EngineName(string engine) => engine switch { "azure" => "Microsoft Azure", "google" => "Google Cloud", _ => "Gemini" };
+    private static string EngineName(string engine) => engine switch { "local" => "tu PC", "azure" => "Microsoft Azure", "google" => "Google Cloud", _ => "Gemini" };
 
     private static async Task<byte[]> OnlineAsync(string engine, VoiceSettings settings, string text)
     {
-        // Más de 20 s de silencio equivale a un fallo: es mejor seguir con la voz de Windows.
-        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        // Una voz en línea muda 20 s equivale a un fallo; la local puede ir lenta si el modelo ocupa el equipo.
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(engine == "local" ? 60 : 20));
         try
         {
             return await (engine switch
             {
+                "local" => LocalSpeech.SynthesizeAsync(text, settings.LocalVoice, limit.Token),
                 "azure" => AzureSpeech.SynthesizeAsync(text, settings.AzureKey, settings.AzureRegion, settings.AzureVoice, token: limit.Token),
                 "google" => GoogleCloudSpeech.SynthesizeAsync(text, settings.GoogleKey, settings.GoogleVoice, limit.Token),
                 _ => GeminiSpeech.SynthesizeAsync(text, settings.GeminiKey, settings.GeminiVoice, limit.Token)
@@ -244,7 +248,7 @@ internal static partial class SpeechReader
     private static string Short(string message) => message.Length > 90 ? message[..90] + "…" : message;
 
     /// <summary>Trozos de hasta ~700 caracteres cortando en finales de frase (la primera parte suena antes).</summary>
-    internal static List<string> Chunk(string text)
+    internal static List<string> Chunk(string text, int first = 260, int next = ChunkChars)
     {
         var chunks = new List<string>();
         if (text.Length == 0) return chunks;
@@ -254,7 +258,7 @@ internal static partial class SpeechReader
             var part = sentence.Value.Trim();
             if (part.Length == 0) continue;
             // La primera parte se mantiene corta para que empiece a sonar enseguida.
-            var limit = chunks.Count == 0 ? 260 : ChunkChars;
+            var limit = chunks.Count == 0 ? first : next;
             if (current.Length > 0 && current.Length + part.Length + 1 > limit) { chunks.Add(current.ToString()); current.Clear(); }
             if (current.Length > 0) current.Append(' ');
             current.Append(part);

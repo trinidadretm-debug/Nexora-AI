@@ -13,7 +13,7 @@ public sealed class AppState
     public Dictionary<string, string> ModelByProvider { get; set; } = new();
     /// <summary>Leer en voz alta cada mensaje del agente al terminar (en cola, uno tras otro).</summary>
     public bool AutoSpeak { get; set; }
-    /// <summary>Motor de voz del narrador: "auto", "azure", "google", "gemini" o "windows".</summary>
+    /// <summary>Motor de voz del narrador: "auto", "local", "gemini", "azure", "google" o "windows".</summary>
     public string VoiceEngine { get; set; } = "auto";
     /// <summary>Versión de las preferencias de voz (1: "gemini" por defecto antiguo pasa a "auto").</summary>
     public int VoicePrefsVersion { get; set; }
@@ -21,6 +21,8 @@ public sealed class AppState
     public string GeminiVoice { get; set; } = "Kore";
     /// <summary>Voz de Google Cloud Text-to-Speech (la clave se guarda en el Administrador de credenciales).</summary>
     public string GoogleVoice { get; set; } = "es-US-Chirp3-HD-Aoede";
+    /// <summary>Voz local gratuita: "mujer" o "hombre".</summary>
+    public string LocalVoice { get; set; } = "mujer";
     /// <summary>Voz de Azure Speech (Jorge o Dalia, latinas) y región de su clave.</summary>
     public string AzureVoice { get; set; } = "es-MX-JorgeNeural";
     public string AzureRegion { get; set; } = "eastus";

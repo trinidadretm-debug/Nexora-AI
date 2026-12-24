@@ -33,17 +33,19 @@ public sealed partial class MainViewModel
             var geminiKey = GeminiKey;
             var googleKey = GoogleCloudSpeech.ReadKey();
             var azureKey = AzureSpeech.ReadKey();
+            var localReady = LocalSpeech.IsInstalled(LocalSpeech.Find(_state.LocalVoice));
             // Sin la clave del motor elegido se usa directamente la voz de Windows.
             var engine = _state.VoiceEngine switch
             {
-                "auto" when azureKey.Length > 0 || geminiKey.Length > 0 || googleKey.Length > 0 => "auto",
+                "auto" when localReady || azureKey.Length > 0 || geminiKey.Length > 0 || googleKey.Length > 0 => "auto",
+                "local" when localReady => "local",
                 "azure" when azureKey.Length > 0 => "azure",
                 "gemini" when geminiKey.Length > 0 => "gemini",
                 "google" when googleKey.Length > 0 => "google",
                 _ => "windows"
             };
             return new Views.SpeechReader.VoiceSettings(engine, geminiKey, _state.GeminiVoice, googleKey, _state.GoogleVoice,
-                azureKey, _state.AzureRegion, _state.AzureVoice, _state.WindowsVoice);
+                azureKey, _state.AzureRegion, _state.AzureVoice, _state.WindowsVoice, _state.LocalVoice);
         };
         Views.SpeechReader.Warning += message => Post(() => Ui?.Notify(message, true));
         _servers.ServersChanged += () => Post(RefreshDevServers);
@@ -122,7 +124,7 @@ public sealed partial class MainViewModel
     /// <summary>Clave de Gemini guardada (para «Probar voz» en Configuración).</summary>
     public string GeminiKey => ModelProviders.ReadKey(ModelProviders.All.First(p => p.Id == "gemini"), _state);
 
-    public void SetVoice(string engine, string geminiVoice, string googleVoice, string azureVoice, string azureRegion, string windowsVoice)
+    public void SetVoice(string engine, string geminiVoice, string googleVoice, string azureVoice, string azureRegion, string windowsVoice, string localVoice)
     {
         _state.VoiceEngine = engine;
         _state.GeminiVoice = geminiVoice;
@@ -130,6 +132,7 @@ public sealed partial class MainViewModel
         _state.AzureVoice = azureVoice;
         _state.AzureRegion = azureRegion;
         _state.WindowsVoice = windowsVoice;
+        _state.LocalVoice = localVoice;
         Views.SpeechReader.RetryOnlineVoices();
         SaveState();
     }

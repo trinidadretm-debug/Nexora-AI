@@ -370,6 +370,14 @@ internal static class AgentToolChecks
         catch (InvalidOperationException) { badRegion = true; }
         require(spoken.Length == 100 && badRegion && voiceServer.Requests.Count == 1 && voiceServer.Requests[0].Url == "https://eastus.tts.speech.microsoft.com/cognitiveservices/v1"
             && System.Xml.Linq.XDocument.Parse(voiceServer.Requests[0].Body).Root!.Value == "Tú & yo <hola>" && voiceServer.Requests[0].Body.Contains("es-MX-DaliaNeural"), "la voz de Azure (Jorge y Dalia) envía texto válido y solo a Microsoft");
+        // ---------- Voces locales: una descarga alterada no se instala
+        var voicesRefused = 0;
+        foreach (var voice in LocalSpeech.Voices)
+        {
+            try { await LocalSpeech.InstallAsync(voice, http: new HttpClient(new FakeDownload())); }
+            catch (InvalidDataException) { voicesRefused++; }
+        }
+        require(voicesRefused == 2 && !LocalSpeech.Voices.Any(LocalSpeech.IsInstalled) && !Directory.EnumerateFiles(LocalSpeech.Root, "*", SearchOption.AllDirectories).Any(), "una descarga de voz que no coincide con la original se descarta");
         // ---------- Motor: los pasos se hacen en orden
         object[] Jumped(string first) => [new { text = "Corregir modo claro", status = first }, new { text = "Crear páginas", status = "in_progress" }, new { text = "Entregar", status = "pending" }];
         var jumping = new TaskConversation { WorkspacePath = project, Messages = [new() { Content = "Haz la lista" }] };
@@ -687,4 +695,9 @@ internal sealed class VoiceServer : HttpMessageHandler
         Requests.Add((request.RequestUri!.ToString(), await request.Content!.ReadAsStringAsync(token)));
         return new HttpResponseMessage { Content = new ByteArrayContent(new byte[100]) };
     }
+}
+
+internal sealed class FakeDownload : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) => Task.FromResult(new HttpResponseMessage { Content = new ByteArrayContent(new byte[500]) });
 }

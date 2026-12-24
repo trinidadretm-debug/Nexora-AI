@@ -374,14 +374,15 @@ public sealed partial class MainPage : Page, IUiServices
 
         // ---------- Narrador (lectura en voz alta) ----------
         appearancePanel.Children.Add(Header("NARRADOR"));
-        var engineIds = new[] { "auto", "windows", "azure", "google", "gemini" };
+        var engineIds = new[] { "auto", "local", "gemini", "azure", "google", "windows" };
         var engines = new[]
         {
-            "Automático · 1.º Azure, 2.º Gemini, último Windows (recomendado)",
-            "Solo Windows · Raúl, Sabina… (sin Internet, no se corta)",
-            "Solo Microsoft Azure · Jorge, Dalia y otras voces latinas naturales",
-            "Solo Google Cloud Text-to-Speech · voces Chirp 3 HD / Neural2",
-            "Solo Gemini · voz neuronal (tu clave de Gemini; cuota muy limitada)"
+            "Automático · 1.º voz local, 2.º Gemini, último Windows (recomendado)",
+            "Solo voz local · mujer u hombre, gratis en tu PC (sin clave ni Internet)",
+            "Solo Gemini · voz neuronal (tu clave de Gemini; cuota muy limitada)",
+            "Solo Microsoft Azure · Jorge, Dalia y otras voces latinas (tu clave)",
+            "Solo Google Cloud Text-to-Speech · voces Chirp 3 HD / Neural2 (tu clave)",
+            "Solo Windows · Raúl, Sabina… (sin Internet)"
         };
         var enginePicker = new ComboBox { Header = "Motor de voz", ItemsSource = engines, SelectedIndex = Math.Max(0, Array.IndexOf(engineIds, s.VoiceEngine)), MinWidth = 480 };
         var geminiVoices = Services.GeminiSpeech.Voices.Select(v => $"{v.Name} · {v.Description}").ToArray();
@@ -397,6 +398,17 @@ public sealed partial class MainPage : Page, IUiServices
             SelectedIndex = windowsVoices.Count == 0 ? -1 : Math.Max(0, windowsVoices.ToList().FindIndex(v => v.Name == s.WindowsVoice))
         };
         string ChosenWindowsVoice() => windowsVoicePicker.SelectedIndex >= 0 ? windowsVoices[windowsVoicePicker.SelectedIndex].Name : string.Empty;
+        // Voces locales gratuitas: cada una se descarga una vez.
+        var localPanel = new StackPanel { Spacing = 4 };
+        var localVoicePicker = new ComboBox
+        {
+            Header = "Voz local gratis", ItemsSource = Services.LocalSpeech.Voices.Select(v => v.Description).ToList(), MinWidth = 440,
+            SelectedIndex = Math.Max(0, Services.LocalSpeech.Voices.ToList().FindIndex(v => v.Name == s.LocalVoice))
+        };
+        Services.LocalSpeech.Voice ChosenLocalVoice() => Services.LocalSpeech.Voices[Math.Max(0, localVoicePicker.SelectedIndex)];
+        var localDownload = new Button { Style = (Style)Application.Current.Resources["FlatButton"] };
+        const string localHelp = "Se baja una vez de github.com y huggingface.co, y después habla en tu PC sin Internet.";
+        var localStatus = new TextBlock { FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Foreground = NexoraAI.Themes.ThemePalette.Brush("SolTextMuted"), Text = localHelp };
         // Azure Speech: clave y región del recurso, y la voz.
         var azureKeyBox = new PasswordBox { Header = "Clave de Azure Speech", Password = Services.AzureSpeech.ReadKey(), MinWidth = 300 };
         var azureRegionBox = new TextBox { Header = "Región", Text = s.AzureRegion, PlaceholderText = "eastus", MinWidth = 130 };
@@ -442,11 +454,16 @@ public sealed partial class MainPage : Page, IUiServices
         void Refresh()
         {
             geminiRow.Visibility = ChosenEngine() is "auto" or "gemini" ? Visibility.Visible : Visibility.Collapsed;
+            var localReady = Services.LocalSpeech.IsInstalled(ChosenLocalVoice());
+            localPanel.Visibility = ChosenEngine() is "auto" or "local" ? Visibility.Visible : Visibility.Collapsed;
+            localDownload.Content = $"⬇ Descargar esta voz ({ChosenLocalVoice().Megabytes} MB)";
+            localDownload.Visibility = localStatus.Visibility = localReady ? Visibility.Collapsed : Visibility.Visible;
             azurePanel.Visibility = ChosenEngine() is "auto" or "azure" ? Visibility.Visible : Visibility.Collapsed;
             googlePanel.Visibility = ChosenEngine() is "auto" or "google" ? Visibility.Visible : Visibility.Collapsed;
             voiceStatus.Text = ChosenEngine() switch
             {
-                "auto" => $"Orden: Azure {(azureKeyBox.Password.Trim().Length > 0 ? "(clave ✓)" : "(falta su clave)")} → Gemini {(ViewModel.GeminiKey.Length > 0 ? "(clave ✓)" : "(falta su clave)")}{(googleKeyBox.Password.Trim().Length > 0 ? " → Google Cloud (clave ✓)" : string.Empty)} → Windows. Si una falla, sigue la siguiente y la que falló descansa un rato.",
+                "auto" => $"Orden: voz local {(localReady ? "(lista ✓)" : "(sin descargar)")} → Gemini {(ViewModel.GeminiKey.Length > 0 ? "(clave ✓)" : "(falta su clave)")}{(azureKeyBox.Password.Trim().Length > 0 ? " → Azure (clave ✓)" : string.Empty)}{(googleKeyBox.Password.Trim().Length > 0 ? " → Google Cloud (clave ✓)" : string.Empty)} → Windows. Si una falla, sigue la siguiente y la que falló descansa un rato.",
+                "local" => "Habla en tu PC: no necesita clave ni Internet y el texto no sale de tu equipo.",
                 "azure" => "Jorge y Dalia son voces neuronales de Microsoft. Necesitan la clave y la región de un recurso «Speech» de portal.azure.com, que tiene un plan gratuito mensual. El texto leído se envía a Microsoft.",
                 "gemini" => ViewModel.GeminiKey.Length == 0
                     ? "⚠ No hay clave de Gemini guardada: se usará la voz de Windows hasta que la añadas en Proveedor y API."
@@ -471,6 +488,7 @@ public sealed partial class MainPage : Page, IUiServices
             finally { loadVoices.IsEnabled = true; }
         }
         enginePicker.SelectionChanged += (_, _) => Refresh();
+        localVoicePicker.SelectionChanged += (_, _) => Refresh();
         azureKeyBox.PasswordChanged += (_, _) => Refresh();
         googleKeyBox.PasswordChanged += (_, _) => Refresh();
         loadVoices.Click += async (_, _) => await LoadGoogleVoicesAsync();
@@ -490,7 +508,7 @@ public sealed partial class MainPage : Page, IUiServices
                 try
                 {
                     await Views.SpeechReader.PreviewAsync(new Views.SpeechReader.VoiceSettings(engine, ViewModel.GeminiKey, ChosenGeminiVoice(),
-                        googleKeyBox.Password.Trim(), ChosenGoogleVoice(), azureKeyBox.Password.Trim(), azureRegionBox.Text, ChosenAzureVoice(), ChosenWindowsVoice()));
+                        googleKeyBox.Password.Trim(), ChosenGoogleVoice(), azureKeyBox.Password.Trim(), azureRegionBox.Text, ChosenAzureVoice(), ChosenWindowsVoice(), ChosenLocalVoice().Name));
                     result.Text = $"✓ Sonando la voz de {name}.";
                 }
                 catch (Exception error) { result.Text = $"No se pudo probar la voz de {name}: {error.Message}"; }
@@ -504,6 +522,22 @@ public sealed partial class MainPage : Page, IUiServices
             block.Children.Add(result);
             return block;
         }
+        localPanel.Children.Add(WithTry(localVoicePicker, "local", "tu PC"));
+        localPanel.Children.Add(localDownload);
+        localPanel.Children.Add(localStatus);
+        localDownload.Click += async (_, _) =>
+        {
+            localDownload.IsEnabled = localVoicePicker.IsEnabled = false;
+            try
+            {
+                await Services.LocalSpeech.InstallAsync(ChosenLocalVoice(), new Progress<int>(percent => localStatus.Text = $"Descargando la voz… {percent} %"));
+                Views.SpeechReader.RetryOnlineVoices();
+                localStatus.Text = localHelp;
+                Refresh();
+            }
+            catch (Exception error) { localStatus.Text = "No se pudo descargar la voz: " + error.Message + ". Pulsa otra vez para reintentarlo."; }
+            finally { localDownload.IsEnabled = localVoicePicker.IsEnabled = true; }
+        };
         azurePanel.Children.Add(WithTry(azureVoicePicker, "azure", "Azure"));
         geminiRow.Children.Add(WithTry(geminiVoicePicker, "gemini", "Gemini"));
         googlePanel.Children.Add(WithTry(googleVoicePicker, "google", "Google Cloud"));
@@ -511,8 +545,9 @@ public sealed partial class MainPage : Page, IUiServices
         // En el mismo orden en que se usan; la de Windows siempre a la vista porque es el respaldo de todas.
         appearancePanel.Children.Add(enginePicker);
         appearancePanel.Children.Add(voiceStatus);
-        appearancePanel.Children.Add(azurePanel);
+        appearancePanel.Children.Add(localPanel);
         appearancePanel.Children.Add(geminiRow);
+        appearancePanel.Children.Add(azurePanel);
         appearancePanel.Children.Add(googlePanel);
         appearancePanel.Children.Add(WithTry(windowsVoicePicker, "windows", "Windows"));
         // ---------- Llevar la configuración a otro PC ----------
@@ -632,7 +667,7 @@ public sealed partial class MainPage : Page, IUiServices
         s.MicaEnabled = mica.Switch.IsOn;
         if (googleKeyBox.Password.Trim() != Services.GoogleCloudSpeech.ReadKey()) Services.GoogleCloudSpeech.SaveKey(googleKeyBox.Password);
         if (azureKeyBox.Password.Trim() != Services.AzureSpeech.ReadKey()) Services.AzureSpeech.SaveKey(azureKeyBox.Password);
-        ViewModel.SetVoice(ChosenEngine(), ChosenGeminiVoice(), ChosenGoogleVoice(), ChosenAzureVoice(), azureRegionBox.Text.Trim(), ChosenWindowsVoice());
+        ViewModel.SetVoice(ChosenEngine(), ChosenGeminiVoice(), ChosenGoogleVoice(), ChosenAzureVoice(), azureRegionBox.Text.Trim(), ChosenWindowsVoice(), ChosenLocalVoice().Name);
 
         // Claves editadas (por proveedor), proveedor y modelo elegidos.
         if (shownProvider is not null)
