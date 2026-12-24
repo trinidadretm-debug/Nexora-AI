@@ -461,6 +461,18 @@ internal static class AgentToolChecks
         require(insisted.Messages.Where(m => m.ToolName == "todo_write").Select(m => m.Content.Contains("☑ Corregir botones")).SequenceEqual([false, false, false, true]), "un paso que ya estaba bien no bloquea la lista: se avisa dos veces como mucho");
         require(TaskBrief.NewlyDone("☑ Corregir footer\n▶ Corregir footer index\n☐ Revisar", "☑ Corregir footer\n▶ Corregir footer index\n☑ Revisar").Count == 0
             && TaskBrief.NewlyDone("▶ Corregir el pie de página", "☑ Corregido el pie de página").Count == 1 && TaskBrief.NewlyDone(null, "☑ Corregir a").Count == 0 && !TaskBrief.IsChangeStep("Repetir check hasta cero fallos"), "solo se comprueban los pasos de cambio que estaban abiertos");
+        // Caso real: marcó la cabecera de cuatro páginas tras cambiar solo un CSS.
+        object[] Header(string header, string footer) => [new { text = "Copiar cabecera y pie de contacto a 4 páginas", status = header }, new { text = "Corregir contraste de botones", status = footer }];
+        var (partial, _) = await Work("Arregla la web", Tool("todo_write", new { items = Header("in_progress", "pending") }),
+            Tool("workspace_write_file", new { path = "estilo.css", content = ".pie{color:#fff}" }), Tool("todo_write", new { items = Header("completed", "completed") }));
+        var partialList = partial.Messages.Last(m => m.ToolName == "todo_write").Content;
+        require(partialList.Contains("☐ Copiar cabecera") && partialList.Contains("☑ Corregir contraste") && partial.Messages.Count(m => m.IsInternal && m.Content.Contains("solo has cambiado estilo.css")) == 1, "cambiar solo un CSS no da por hecha la cabecera de cuatro páginas");
+        string[] four = ["a.html", "b.html", "c.html", "d.html"];
+        require(TaskBrief.Covers("Copiar cabecera a 4 páginas", ["d.html"], four) && !TaskBrief.Covers("Copiar cabecera a 4 páginas", ["b.html"], ["a.html", "b.html"]) && TaskBrief.Covers("Rellenar footer en 4 páginas", ["js/components.js"], ["js/components.js"])
+            && !TaskBrief.Covers("Corregir robots.txt", ["index.html"], ["index.html"]) && TaskBrief.Covers("Corregir sitemap en robots.txt", [@"web\robots.txt"], [@"web\robots.txt"]) && TaskBrief.Covers("Corregir contraste en 4 páginas", ["a.css"], ["a.css"])
+            && TaskBrief.Covers("Cargar animations.js en contacto", ["contacto.html"], ["contacto.html"]), "cada paso se contrasta con los archivos que le tocan");
+        require(TaskBrief.WaitingChange("☑ a\n☐ Corregir contraste\n▶ Rellenar footer vacío") == "Rellenar footer vacío" && TaskBrief.WaitingChange("▶ Repetir check\n☐ Corregir contraste") == "Corregir contraste" && TaskBrief.WaitingChange("▶ Revisar la web") is null, "el aviso señala el paso en curso");
+        require(new[] { "Reauda", "reanudar", "Reanuda", "retoma", "continua" }.All(text => TaskBrief.RequestStep(text) is null) && TaskBrief.RequestStep("Cambia el logo") is not null, "«reanudar» sigue con la lista sin añadirse como paso");
         // ---------- Motor: leer sin parar no es avanzar
         var (idleThread, _) = await Work("Arregla la web", [Tool("todo_write", new { items = Fixes("in_progress", "pending", "pending") }), .. Enumerable.Range(0, 12).Select(i => Tool("workspace_search", new { query = "botón " + i }))]);
         var (asker, _) = await Work("Explica la web", [.. Enumerable.Range(0, 14).Select(i => Tool("workspace_search", new { query = "botón " + i }))]);

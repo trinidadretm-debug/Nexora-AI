@@ -120,14 +120,24 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             var changedFiles = false;
             var briefReviewed = false;
             var openTasksNudged = false;
-            // La lista no se cree a ciegas: un «Corregir…» sin ningún cambio desde la lista anterior vuelve a pendiente.
+            // La lista no se cree a ciegas: un «Corregir…» sin el cambio que le corresponde vuelve a pendiente.
             string? lastList;
-            bool workSinceList, verifiedSinceList = false;
+            // workSinceList: acciones cuyo efecto no se conoce por archivo (un comando, un clic, un subagente).
+            bool workSinceList = false, verifiedSinceList = false;
+            var changedSinceList = new List<string>();
+            var changedInRun = new List<string>();
             lock (task.Messages)
             {
                 var listed = TaskBrief.LastTodo(task.Messages);
                 lastList = listed?.Content;
-                workSinceList = listed is not null && task.Messages.Skip(task.Messages.IndexOf(listed)).Any(message => message.ToolChanged);
+                if (listed is not null)
+                    foreach (var message in task.Messages.Skip(task.Messages.IndexOf(listed)).Where(message => message.ToolChanged)) NoteChange(message.ToolChangedPath);
+            }
+            void NoteChange(string? path)
+            {
+                if (string.IsNullOrEmpty(path)) { workSinceList = true; return; }
+                changedSinceList.Add(path);
+                changedInRun.Add(path);
             }
             var reopenedSteps = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             // Lecturas desde el último cambio, para no quedarse releyendo lo mismo sin empezar a corregir.
@@ -388,25 +398,30 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                         droppedTasks.RemoveAll(step => TaskBrief.Dropped([step], result.Text).Count == 0);
                         var finished = TaskBrief.NewlyDone(lastList, result.Text);
                         // Como mucho dos avisos por paso: puede que ya estuviera bien o que lo arreglara otro cambio.
-                        var unproven = workSinceList ? [] : finished.Where(step => reopenedSteps.GetValueOrDefault(step) is var times && times < 2 && !(times > 0 && verifiedSinceList)).ToList();
+                        var unproven = workSinceList ? [] : finished.Where(step => !TaskBrief.Covers(step, changedSinceList, changedInRun) && reopenedSteps.GetValueOrDefault(step) is var times && times < 2 && !(times > 0 && verifiedSinceList)).ToList();
                         if (unproven.Count > 0)
                         {
                             foreach (var step in unproven) reopenedSteps[step] = reopenedSteps.GetValueOrDefault(step) + 1;
                             var corrected = TaskBrief.Reopen(result.Text, unproven);
                             result = result with { Text = corrected, Summary = TaskBrief.Progress(corrected) };
-                            journal.Record(run, "steps_reopened", "Pasos marcados sin ningún cambio", string.Join("; ", unproven));
-                            warning = (warning is null ? string.Empty : warning + "\n") + $"Has marcado como hechos estos pasos, pero no has cambiado ningún archivo desde tu lista anterior: {string.Join("; ", unproven)}. Los he devuelto a pendientes. Haz ahora el primero editando su archivo y márcalo después. Si ya estaba resuelto, compruébalo (panel_browser check, workspace_run_check o una prueba) y vuelve a marcarlo.";
+                            journal.Record(run, "steps_reopened", "Pasos marcados sin su cambio", string.Join("; ", unproven));
+                            warning = (warning is null ? string.Empty : warning + "\n") + $"Has marcado como hechos estos pasos, pero {(changedSinceList.Count == 0 ? "no has cambiado ningún archivo desde tu lista anterior" : $"desde tu lista anterior solo has cambiado {string.Join(", ", changedSinceList.Select(Path.GetFileName).Distinct().Take(8))}, y no son los archivos de esos pasos")}: {string.Join("; ", unproven)}. Los he devuelto a pendientes. Haz ahora el primero editando su archivo y márcalo después. Si ya estaba resuelto, compruébalo (panel_browser check, workspace_run_check o una prueba) y vuelve a marcarlo.";
                         }
-                        else if (finished.Count > 0) workSinceList = verifiedSinceList = false;
+                        else if (finished.Count > 0)
+                        {
+                            workSinceList = verifiedSinceList = false;
+                            changedSinceList.Clear();
+                        }
                         lastList = result.Text;
                         trackedTasks = TaskBrief.OpenSteps(result.Text);
                         pendingSteps = trackedTasks.ToList();
                         openTasks = trackedTasks.ToArray();
                     }
 
-                    if (IsWork(name, result))
+                    if (IsWork(call, result))
                     {
-                        workSinceList = true;
+                        if (result.Changed) NoteChange(result.ChangedPath);
+                        else workSinceList = true;
                         worked = true;
                         seenReads.Clear();
                         rereads = 0;
@@ -505,7 +520,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                     warning = (warning is null ? string.Empty : warning + "\n") + (ListNote() is { Length: > 0 } note ? note.TrimEnd()
                         : "Llevas varias acciones sin lista de tareas. Si la petición necesita más de un paso, llama ahora a todo_write con sus pasos y síguelos en orden; si es una consulta simple, continúa sin lista.");
                 idleRounds = worked ? 0 : idleRounds + 1;
-                if ((idleRounds >= 12 || rereads >= 4) && idleNudges < 5 && openTasks.FirstOrDefault(TaskBrief.IsChangeStep) is { } waiting)
+                if ((idleRounds >= 12 || rereads >= 4) && idleNudges < 5 && openTasks.Length > 0 && TaskBrief.WaitingChange(lastList) is { } waiting)
                 {
                     idleNudges++;
                     journal.Record(run, "reading_loop", "Muchas lecturas sin ningún cambio", $"{idleRounds} rondas, {rereads} lecturas repetidas");
@@ -865,12 +880,18 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
     }
 
     /// <summary>Acción que pudo hacer avanzar un paso: cambió archivos o actuó fuera de ellos, y terminó bien.</summary>
-    private static bool IsWork(string name, ToolExecution result) => result.Changed
-        || !result.Failed && !result.Text.StartsWith("Acción aplazada", StringComparison.Ordinal) && !result.Text.StartsWith("Error", StringComparison.Ordinal)
-            && (name == "terminal_run" ? result.Summary == "Salida 0"
-                : name is "lab_start" or "lab_sql" or "image_generate" or "file_download" or "subagent_run" or "fs_manage"
-                || name.StartsWith("computer_", StringComparison.Ordinal) && !IsReadOnlyTool(name)
-                || name.StartsWith("mcp__", StringComparison.Ordinal) && IsProjectMutationTool(name));
+    private static bool IsWork(ChatToolCall call, ToolExecution result)
+    {
+        var name = call.Function.Name;
+        if (result.Changed) return true;
+        if (result.Failed || IsReadOnlyTool(name) || result.Text.StartsWith("Acción aplazada", StringComparison.Ordinal) || result.Text.StartsWith("Error", StringComparison.Ordinal)
+            || result.Text.StartsWith("El usuario rechazó", StringComparison.Ordinal)) return false;
+        if (name == "terminal_run") return result.Summary == "Salida 0";
+        if (name == "panel_browser") return Regex.IsMatch(call.Function.Arguments, "\"(?:click|fill|press_enter)\"");
+        // Comprobar, preguntar, planificar o levantar la web no arregla nada.
+        return name is not ("ask_user" or "plan_add" or "plan_complete" or "workspace_run_check" or "http_request")
+            && !name.StartsWith("server_", StringComparison.Ordinal) && !name.Contains("__browser_navigate", StringComparison.Ordinal);
+    }
 
     private static bool IsReadOnlyTool(string name) => name is
         "workspace_list_files" or "workspace_read_file" or "workspace_search" or

@@ -145,8 +145,29 @@ internal static partial class TaskBrief
         }).ToList();
     }
 
-    /// <summary>Paso que solo puede terminarse cambiando algo: «Corregir el pie», «Quitar enlaces», «Crear páginas».</summary>
-    public static bool IsChangeStep(string step) => ChangeStep().IsMatch(step);
+    /// <summary>Paso que solo puede terminarse cambiando algo. Lo son todos menos los de mirar, comprobar, poner en marcha o contar.</summary>
+    public static bool IsChangeStep(string step) => !LookStep().IsMatch(step);
+
+    /// <summary>
+    /// Si los archivos cambiados pueden haber resuelto el paso. «Copiar la cabecera a 4 páginas» no queda hecho por tocar solo un CSS,
+    /// ni «Corregir robots.txt» sin cambiar robots.txt. Si el paso no dice qué archivo toca, vale cualquier cambio.
+    /// </summary>
+    public static bool Covers(string step, IReadOnlyCollection<string> recent, IReadOnlyCollection<string> all)
+    {
+        if (recent.Count == 0) return false;
+        var named = NamedFile().Matches(step).Select(m => m.Value).ToList();
+        if (named.Count > 0) return named.Any(name => all.Any(path => Path.GetFileName(path).Equals(Path.GetFileName(name), StringComparison.OrdinalIgnoreCase)));
+        if (PageCount().Match(step) is not { Success: true } pages || StyleStep().IsMatch(step)) return true;
+        static bool IsMarkup(string path) => Path.GetExtension(path).ToLowerInvariant() is not (".css" or ".scss" or ".less" or ".md" or ".txt" or ".json" or ".xml" or ".svg" or ".png" or ".jpg" or ".webp");
+        // Un script o una plantilla puede arreglar todas las páginas a la vez; editándolas a mano hacen falta todas.
+        if (recent.Any(path => IsMarkup(path) && !path.EndsWith(".html", StringComparison.OrdinalIgnoreCase))) return true;
+        var expected = int.TryParse(pages.Groups[1].Value, out var count) ? count : 1;
+        return recent.Any(IsMarkup) && all.Where(IsMarkup).Distinct(StringComparer.OrdinalIgnoreCase).Count() >= expected;
+    }
+
+    /// <summary>Arreglo en el que está el agente: el paso en curso o, si ese es de comprobar, el primero pendiente.</summary>
+    public static string? WaitingChange(string? todo) => todo is null ? null
+        : OpenSteps(string.Join('\n', todo.Split('\n').Where(line => line.TrimStart().StartsWith('▶')))).Concat(OpenSteps(todo)).FirstOrDefault(IsChangeStep);
 
     /// <summary>Pasos de cambio que estaban abiertos en la lista anterior y la nueva da por terminados.</summary>
     public static List<string> NewlyDone(string? previous, string todo)
@@ -179,10 +200,17 @@ internal static partial class TaskBrief
     private static partial Regex FollowUp();
     [GeneratedRegex(@"\b(?:crea\w*|cr[eé]a\w*|desarroll\w*|dise[nñ]\w*|constru\w*|implement\w*|program\w*|genera\w*|haz|hacer|build|create|develop|implement)\b", RegexOptions.IgnoreCase)]
     private static partial Regex Build();
-    [GeneratedRegex(@"^\W*(?:contin[uú]\w*|sigue|dale|adelante|ok|okay|vale|s[ií]|gracias|continue|go on)\W*$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^\W*(?:contin[uú]\w*|rea[nu]+d\w*|retom\w*|prosig\w*|resume|sigue|dale|adelante|ok|okay|vale|s[ií]|gracias|continue|go on)\W*$", RegexOptions.IgnoreCase)]
     private static partial Regex OnlyContinue();
-    [GeneratedRegex(@"^\W*(?:corr[ie]g\w*|correc\w*|arregl\w*|repar\w*|quit\w*|elimin\w*|borr\w*|cambi\w*|reemplaz\w*|sustitu\w*|redirig\w*|a[nñ]ad\w*|agreg\w*|crea\w*|implement\w*|unific\w*|armoniz\w*|actualiz\w*|edit\w*|escrib\w*|refactor\w*|mejor\w*|ajust\w*|renombr\w*|traduc\w*|integr\w*|poner|pon|fix\w*|add\w*|create\w*|update\w*|remove\w*|change\w*|write|build)\b", RegexOptions.IgnoreCase)]
-    private static partial Regex ChangeStep();
+    [GeneratedRegex(@"^\W*(?:revis\w*|comprob\w*|comprueb\w*|prob\w*|prueb\w*|verific\w*|valid\w*|repet\w*|repit\w*|pasar|ejecut\w*|levant\w*|inici\w*|arranc\w*|det[eé]n\w*|abr\w*|analiz\w*|audit\w*|leer|leo|lee|estudi\w*|inspec\w*|investig\w*|explor\w*|mir\w*|ver|busc\w*|identific\w*|detect\w*|localiz\w*|encontr\w*|diagnos\w*|captur\w*|entend\w*|evalu\w*|compar\w*|entreg\w*|expli\w*|resum\w*|inform\w*|respond\w*|pregunt\w*|confirm\w*|plan\w*|decid\w*|list\w*|check\w*|review\w*|verify\w*|test\w*|run\w*|read\w*|open\w*|find\w*|start\w*|explain\w*|deliver\w*)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex LookStep();
+    // Archivos que solo se arreglan cambiándolos a ellos; un fallo de una página puede estar en su HTML, su CSS o su script.
+    [GeneratedRegex(@"[\w./\\-]+\.(?:txt|xml|json|md|ya?ml|sql|htaccess|toml|ini)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex NamedFile();
+    [GeneratedRegex(@"(?:\b(\d{1,2})\s+)?\bp[aá]ginas\b", RegexOptions.IgnoreCase)]
+    private static partial Regex PageCount();
+    [GeneratedRegex(@"\b(?:css|estilos?|contraste|colou?r(?:es)?|desbord\w*|overflow|ancho|responsive|m[oó]vil)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex StyleStep();
     [GeneratedRegex(@"^([\s│|]*)(?:[├└]─+|[+|`\\]-{2,})\s*([^\s#←]+(?: [^\s#←(─-][^\s#←]*)*)")]
     private static partial Regex Branch();
     [GeneratedRegex(@"^([\w.-]+)[/\\]?$")]
