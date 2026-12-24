@@ -67,6 +67,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _tools.Extensions.Add(new ProjectInspector());
         _tools.Extensions.Add(_terminal);
         _tools.Extensions.Add(_servers);
+        BrowserTools.LocalSite = _servers.LocalSite;
         // Por si Nexora se cierra sin pasar por DisposeAsync: no dejar servidores huérfanos.
         AppDomain.CurrentDomain.ProcessExit += (_, _) => { _servers.StopAll(); _android.Dispose(); };
         _tools.Extensions.Add(_planTools);

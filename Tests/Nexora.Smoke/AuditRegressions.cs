@@ -262,6 +262,8 @@ internal static class AuditRegressions
         File.WriteAllText(Path.Combine(project, "web.cjs"), "require('node:http').createServer((q,r)=>r.end('puerto '+process.env.PORT)).listen({port:+process.argv[2],host:'127.0.0.1'});");
         var web = await Call("server_start", new { command = "node web.cjs {port}", shell = "cmd" });
         require(!web.Failed && System.Text.RegularExpressions.Regex.IsMatch(web.Text, @"http://localhost:(9\d{3})/[\s\S]*«puerto \1»"), "server_start elige un puerto libre con {port}: " + web.Summary);
+        var twin = await Call("server_start", new { command = "node web.cjs {port}", shell = "cmd" });
+        require(servers.Active.Count == 1 && twin.Summary == web.Summary && servers.LocalSite(project) == web.Summary && servers.LocalSite(dir + "-otro") is null, "repetir server_start reutiliza el servidor que ya está en marcha");
         await Call("server_stop", new { id = 0 });
 
         File.WriteAllText(Path.Combine(project, "tienda.sql"), "CREATE TABLE productos (id INT PRIMARY KEY, nombre VARCHAR(50));\nINSERT INTO productos VALUES (1,'Piñata €');\n");

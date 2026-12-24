@@ -43,7 +43,10 @@ internal static class PageAudit
     public static async Task<Services.ToolExecution> SiteAsync(IPageBrowser page, Uri start, CancellationToken token)
     {
         var pending = new Queue<string>([start.GetLeftPart(UriPartial.Query)]);
-        var seen = new HashSet<string>(pending, StringComparer.OrdinalIgnoreCase);
+        // «/» y «/index.html» son la misma página: revisarla dos veces duplicaba sus fallos.
+        static string Key(string address) => Uri.TryCreate(address, UriKind.Absolute, out var link) && link.AbsolutePath.EndsWith("/index.html", StringComparison.OrdinalIgnoreCase)
+            ? link.GetLeftPart(UriPartial.Path)[..^"index.html".Length] + link.Query : address;
+        var seen = new HashSet<string>(pending.Select(Key), StringComparer.OrdinalIgnoreCase);
         var output = new StringBuilder();
         // Un fallo de la plantilla se repite en todas las páginas: se agrupa para no gastar contexto.
         var found = new Dictionary<string, List<string>>(StringComparer.Ordinal);
@@ -62,7 +65,7 @@ internal static class PageAudit
                 if (!found.TryGetValue(problem, out var pages)) found[problem] = pages = [];
                 pages.Add(name);
             }
-            foreach (var link in result.Pages) if (seen.Add(link)) pending.Enqueue(link);
+            foreach (var link in result.Pages) if (seen.Add(Key(link))) pending.Enqueue(link);
         }
         output.Insert(0, $"Revisión visual de {reviewed} páginas en escritorio y móvil: {clean} sin fallos, {found.Count} fallos distintos.\n");
         foreach (var (problem, pages) in found.OrderByDescending(p => p.Value.Count)) output.AppendLine($"- [{(pages.Count == reviewed && reviewed > 2 ? "todas" : string.Join(", ", pages))}] {problem}");

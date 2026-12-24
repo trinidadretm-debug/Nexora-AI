@@ -120,6 +120,19 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             var changedFiles = false;
             var briefReviewed = false;
             var openTasksNudged = false;
+            // La lista no se cree a ciegas: un «Corregir…» sin ningún cambio desde la lista anterior vuelve a pendiente.
+            string? lastList;
+            bool workSinceList, verifiedSinceList = false;
+            lock (task.Messages)
+            {
+                var listed = TaskBrief.LastTodo(task.Messages);
+                lastList = listed?.Content;
+                workSinceList = listed is not null && task.Messages.Skip(task.Messages.IndexOf(listed)).Any(message => message.ToolChanged);
+            }
+            var reopenedSteps = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            // Lecturas desde el último cambio, para no quedarse releyendo lo mismo sin empezar a corregir.
+            var seenReads = new HashSet<string>(StringComparer.Ordinal);
+            int rereads = 0, idleRounds = 0, idleNudges = 0;
             var fileWriteNudges = 0;
             for (var round = 0; round < rounds; round++)
             {
@@ -279,7 +292,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 }
 
                 string? warning = null;
-                bool pauseForRepetition = false;
+                bool pauseForRepetition = false, worked = false;
                 var viewed = new List<string>();
                 // Varias lecturas pueden ir juntas; de las acciones con efectos solo se ejecuta la primera de la ronda, para
                 // que el modelo vea su resultado antes de decidir la siguiente.
@@ -373,11 +386,33 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                             warning = (warning is null ? string.Empty : warning + "\n") + $"Has dejado atrás estos pasos de tu lista sin empezarlos: {string.Join("; ", skipped)}. Sigue el orden: si ya están hechos, compruébalos y márcalos completed; si no, hazlos ahora, antes del paso actual. Si dependen de un paso posterior, muévelos detrás de él en la lista con todo_write.";
                         }
                         droppedTasks.RemoveAll(step => TaskBrief.Dropped([step], result.Text).Count == 0);
+                        var finished = TaskBrief.NewlyDone(lastList, result.Text);
+                        // Como mucho dos avisos por paso: puede que ya estuviera bien o que lo arreglara otro cambio.
+                        var unproven = workSinceList ? [] : finished.Where(step => reopenedSteps.GetValueOrDefault(step) is var times && times < 2 && !(times > 0 && verifiedSinceList)).ToList();
+                        if (unproven.Count > 0)
+                        {
+                            foreach (var step in unproven) reopenedSteps[step] = reopenedSteps.GetValueOrDefault(step) + 1;
+                            var corrected = TaskBrief.Reopen(result.Text, unproven);
+                            result = result with { Text = corrected, Summary = TaskBrief.Progress(corrected) };
+                            journal.Record(run, "steps_reopened", "Pasos marcados sin ningún cambio", string.Join("; ", unproven));
+                            warning = (warning is null ? string.Empty : warning + "\n") + $"Has marcado como hechos estos pasos, pero no has cambiado ningún archivo desde tu lista anterior: {string.Join("; ", unproven)}. Los he devuelto a pendientes. Haz ahora el primero editando su archivo y márcalo después. Si ya estaba resuelto, compruébalo (panel_browser check, workspace_run_check o una prueba) y vuelve a marcarlo.";
+                        }
+                        else if (finished.Count > 0) workSinceList = verifiedSinceList = false;
+                        lastList = result.Text;
                         trackedTasks = TaskBrief.OpenSteps(result.Text);
                         pendingSteps = trackedTasks.ToList();
                         openTasks = trackedTasks.ToArray();
                     }
 
+                    if (IsWork(name, result))
+                    {
+                        workSinceList = true;
+                        worked = true;
+                        seenReads.Clear();
+                        rereads = 0;
+                    }
+                    else if (IsReadOnlyTool(name) && name != "todo_write" && !seenReads.Add(CallKey(call))) rereads++;
+                    if (name != "server_start" && IsSuccessfulVerification(name, result)) verifiedSinceList = true;
                     if (name == "panel_browser" && !result.Failed && call.Function.Arguments.Contains("\"check\"", StringComparison.Ordinal)) pageCheckDue = false;
                     if (result.Changed && settings.SubagentDepth == 0 && enabled.Contains("panel_browser") && enabled.Contains("server_start") && IsWebPage(result.ChangedPath, settings.WorkspacePath)) pageCheckDue = true;
                     if (result.Changed)
@@ -469,6 +504,14 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 if (listDue && ++roundsWithoutList == 2)
                     warning = (warning is null ? string.Empty : warning + "\n") + (ListNote() is { Length: > 0 } note ? note.TrimEnd()
                         : "Llevas varias acciones sin lista de tareas. Si la petición necesita más de un paso, llama ahora a todo_write con sus pasos y síguelos en orden; si es una consulta simple, continúa sin lista.");
+                idleRounds = worked ? 0 : idleRounds + 1;
+                if ((idleRounds >= 12 || rereads >= 4) && idleNudges < 5 && openTasks.FirstOrDefault(TaskBrief.IsChangeStep) is { } waiting)
+                {
+                    idleNudges++;
+                    journal.Record(run, "reading_loop", "Muchas lecturas sin ningún cambio", $"{idleRounds} rondas, {rereads} lecturas repetidas");
+                    warning = (warning is null ? string.Empty : warning + "\n") + $"Llevas {idleRounds} rondas sin cambiar nada{(rereads > 0 ? $" y has repetido {rereads} lecturas" : string.Empty)}, y «{waiting}» sigue sin hacer. No vuelvas a leer lo que ya has leído: tu siguiente acción debe ser editar el archivo que lo causa con workspace_edit_file o workspace_multi_edit, aunque sea solo una parte. Si algo te lo impide, dilo.";
+                    idleRounds = rereads = 0;
+                }
                 if (warning is not null)
                     await SaveAsync(new ConversationMessage { Role = "user", Content = warning }, display: false);
             }
@@ -820,6 +863,14 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
         try { return Directory.EnumerateFiles(workspace, "*.html").Any(); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
+
+    /// <summary>Acción que pudo hacer avanzar un paso: cambió archivos o actuó fuera de ellos, y terminó bien.</summary>
+    private static bool IsWork(string name, ToolExecution result) => result.Changed
+        || !result.Failed && !result.Text.StartsWith("Acción aplazada", StringComparison.Ordinal) && !result.Text.StartsWith("Error", StringComparison.Ordinal)
+            && (name == "terminal_run" ? result.Summary == "Salida 0"
+                : name is "lab_start" or "lab_sql" or "image_generate" or "file_download" or "subagent_run" or "fs_manage"
+                || name.StartsWith("computer_", StringComparison.Ordinal) && !IsReadOnlyTool(name)
+                || name.StartsWith("mcp__", StringComparison.Ordinal) && IsProjectMutationTool(name));
 
     private static bool IsReadOnlyTool(string name) => name is
         "workspace_list_files" or "workspace_read_file" or "workspace_search" or

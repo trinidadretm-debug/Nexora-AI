@@ -17,6 +17,8 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
     {
         public required int Id { get; init; }
         public required string Command { get; init; }
+        /// <summary>Comando tal como lo pidió el agente, con {port} sin sustituir.</summary>
+        public string? Request { get; init; }
         public required string Directory { get; init; }
         public required Process Process { get; init; }
         public StringBuilder Log { get; } = new();
@@ -127,6 +129,7 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
         }
         var shell = ToolHelpers.GetString(root, "shell") ?? (TerminalTool.AvailableShells.Contains(state.TerminalShell) ? state.TerminalShell : TerminalTool.DefaultShell);
         if (!TerminalTool.AvailableShells.Contains(shell)) return "Error: shell no válido.";
+        var request = shell + ">" + command.Trim();
         // Puerto automático: libre, de 4 cifras y poco habitual, para no chocar con lo que ya use el equipo.
         int? assigned = command.Contains("{port}", StringComparison.OrdinalIgnoreCase) ? FreePort(ToolHelpers.GetInt(root, "port") ?? 0) : null;
         if (assigned is not null) command = command.Replace("{port}", assigned.ToString(), StringComparison.OrdinalIgnoreCase);
@@ -140,6 +143,10 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
 
         lock (_gate)
         {
+            // Con {port} cada llamada elegía un puerto nuevo y dejaba otro servidor igual en marcha.
+            var twin = assigned is null ? null : _servers.Values.FirstOrDefault(s => s.Running && s.Url is not null && s.Request == request && s.Directory == directory);
+            if (twin is not null)
+                return new ToolExecution($"Ya hay un servidor #{twin.Id} activo con ese comando y esa carpeta: {twin.Url}. Sigue sirviendo los archivos actuales; úsalo. Si necesitas reiniciarlo, deténlo antes con server_stop {{\"id\":{twin.Id}}}.", Summary: twin.Url);
             var same = _servers.Values.FirstOrDefault(s => s.Running && port is not null && s.Port == port);
             if (same is not null)
                 return $"Ya hay un servidor #{same.Id} activo en el puerto {port} ({same.Command}). URL: {same.Url}. Reutilízalo o detenlo con server_stop.";
@@ -164,7 +171,7 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
         if (port is not null) start.Environment["PORT"] = port.ToString();
         var process = new Process { StartInfo = start, EnableRaisingEvents = true };
         Entry entry;
-        lock (_gate) entry = new Entry { Id = _nextId++, Command = command, Directory = directory, Process = process, Port = port };
+        lock (_gate) entry = new Entry { Id = _nextId++, Command = command, Request = request, Directory = directory, Process = process, Port = port };
         void OnLine(string? line, bool error)
         {
             if (line is null) return;
@@ -264,6 +271,15 @@ public sealed partial class ServerTool : IToolExecutor, IDisposable
         if (all.Count == 0) return "No hay servidores en segundo plano.";
         return string.Join('\n', all.Select(s =>
             $"#{s.Id} · {(s.Running ? "activo" : "terminado")} · {s.Url ?? "sin URL"} · desde {s.Started:HH:mm:ss} · {s.Command}"));
+    }
+
+    /// <summary>Última web en marcha de esa carpeta de proyecto (o de una subcarpeta).</summary>
+    public string? LocalSite(string? workspace)
+    {
+        if (string.IsNullOrWhiteSpace(workspace)) return null;
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace)) + Path.DirectorySeparatorChar;
+        lock (_gate) return _servers.Values.Where(s => s.Running && s.Url?.StartsWith("http", StringComparison.Ordinal) == true
+            && (s.Directory + Path.DirectorySeparatorChar).StartsWith(root, StringComparison.OrdinalIgnoreCase)).OrderByDescending(s => s.Id).FirstOrDefault()?.Url;
     }
 
     /// <summary>Servidores activos, para mostrarlos en la interfaz.</summary>

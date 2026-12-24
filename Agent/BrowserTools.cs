@@ -22,6 +22,8 @@ public sealed class BrowserTools : IToolExecutor
     private static readonly string[] Actions = ["open", "check", "read", "click", "fill", "press_enter", "screenshot", "scroll"];
     private readonly HashSet<string> _hosts = new(StringComparer.OrdinalIgnoreCase);
     public IPageBrowser? Page { get; set; }
+    /// <summary>Dirección de la web del proyecto que ya está levantada con server_start, si hay alguna.</summary>
+    public Func<string, string?>? LocalSite { get; set; }
 
     public IEnumerable<JsonElement> GetDefinitions(AppState state)
     {
@@ -35,7 +37,7 @@ public sealed class BrowserTools : IToolExecutor
                 properties = new Dictionary<string, object>
                 {
                     ["action"] = new { type = "string", @enum = Actions },
-                    ["url"] = new { type = "string", description = "Para open y check: dirección http(s) completa. En check, sin url usa la página abierta." },
+                    ["url"] = new { type = "string", description = "Para open y check: dirección http(s) completa. En check, sin url usa la página local abierta o la web levantada con server_start." },
                     ["ref"] = new { type = "integer", minimum = 1, description = "Elemento, según el último read." },
                     ["text"] = new { type = "string", description = "Para fill: valor del campo, u opción de una lista." },
                     ["amount"] = new { type = "integer", minimum = -20, maximum = 20, description = "Para scroll: pantallas; negativo sube." }
@@ -58,9 +60,12 @@ public sealed class BrowserTools : IToolExecutor
         if (!Actions.Contains(action)) return Fail("action debe ser " + string.Join(", ", Actions) + ".");
         try
         {
-            if (action == "open" || action == "check" && ToolHelpers.GetString(root, "url") is { Length: > 0 })
+            var requested = ToolHelpers.GetString(root, "url")?.Trim();
+            // check no necesita una página abierta: usa la web del proyecto que ya está en marcha.
+            if (action == "check" && string.IsNullOrEmpty(requested) && await page.AddressAsync() is not { IsLoopback: true }) requested = LocalSite?.Invoke(state.WorkspacePath);
+            if (action == "open" || action == "check" && requested is { Length: > 0 })
             {
-                if (!Uri.TryCreate(ToolHelpers.GetString(root, "url")?.Trim(), UriKind.Absolute, out var url) || url.Scheme is not ("http" or "https")) return Fail("url debe ser una dirección http(s) completa.");
+                if (!Uri.TryCreate(requested, UriKind.Absolute, out var url) || url.Scheme is not ("http" or "https")) return Fail("url debe ser una dirección http(s) completa.");
                 if (action == "check" && !url.IsLoopback) return Fail("check solo revisa tu web local; levántala con server_start.");
                 if (url.UserInfo.Length > 0) return Fail("la URL no puede incluir credenciales.");
                 if (!await VisitAsync(url, confirm)) return "El usuario rechazó abrir la página.";
@@ -76,7 +81,7 @@ public sealed class BrowserTools : IToolExecutor
                 };
             }
 
-            if (await page.AddressAsync() is not { } current) return Fail("no hay ninguna página abierta; usa open.");
+            if (await page.AddressAsync() is not { } current) return Fail(action == "check" ? "no hay ninguna web en marcha; levántala con server_start y repite check." : "no hay ninguna página abierta; usa open.");
             // La página pudo cambiar de sitio por un enlace o porque el usuario navegó: su contenido también necesita permiso.
             if (!await VisitAsync(current, confirm)) return "El usuario no permitió usar esta página.";
             switch (action)

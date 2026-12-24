@@ -145,6 +145,33 @@ internal static partial class TaskBrief
         }).ToList();
     }
 
+    /// <summary>Paso que solo puede terminarse cambiando algo: «Corregir el pie», «Quitar enlaces», «Crear páginas».</summary>
+    public static bool IsChangeStep(string step) => ChangeStep().IsMatch(step);
+
+    /// <summary>Pasos de cambio que estaban abiertos en la lista anterior y la nueva da por terminados.</summary>
+    public static List<string> NewlyDone(string? previous, string todo)
+    {
+        if (previous is null) return [];
+        var open = OpenSteps(previous).Select(Words).ToList();
+        var done = DoneSteps(previous).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return DoneSteps(todo).Where(step => IsChangeStep(step) && !done.Contains(step) && Words(step) is var words
+            && open.Any(other => words.Count(other.Contains) * 3 >= words.Union(other).Count() * 2)).ToList();
+    }
+
+    /// <summary>Devuelve esos pasos a pendientes en el texto de la lista.</summary>
+    public static string Reopen(string todo, IReadOnlyCollection<string> steps) => string.Join('\n', todo.ReplaceLineEndings("\n").Split('\n')
+        .Select(line => line.StartsWith('☑') && steps.Contains(line[1..].Trim()) ? "☐" + line[1..] : line));
+
+    /// <summary>Resumen de la tarjeta: «Tareas 2/5 · paso actual».</summary>
+    public static string Progress(string todo)
+    {
+        var current = todo.Split('\n').Select(line => line.Trim()).FirstOrDefault(line => line.StartsWith('▶'))?[1..].Trim();
+        var done = DoneSteps(todo).Count;
+        return $"Tareas {done}/{done + OpenSteps(todo).Count}" + (current is null ? string.Empty : " · " + current);
+    }
+
+    private static List<string> DoneSteps(string todo) => todo.Split('\n').Select(line => line.Trim()).Where(line => line.StartsWith('☑')).Select(line => line[1..].Trim()).ToList();
+
     /// <summary>Raíces de las palabras con significado: «crear las páginas» y «creando páginas» cuentan como lo mismo.</summary>
     private static HashSet<string> Words(string text) => Word().Matches(text.ToLowerInvariant()).Select(m => m.Value).Where(w => w.Length > 3).Select(w => w[..Math.Min(5, w.Length)]).ToHashSet();
 
@@ -154,6 +181,8 @@ internal static partial class TaskBrief
     private static partial Regex Build();
     [GeneratedRegex(@"^\W*(?:contin[uú]\w*|sigue|dale|adelante|ok|okay|vale|s[ií]|gracias|continue|go on)\W*$", RegexOptions.IgnoreCase)]
     private static partial Regex OnlyContinue();
+    [GeneratedRegex(@"^\W*(?:corr[ie]g\w*|correc\w*|arregl\w*|repar\w*|quit\w*|elimin\w*|borr\w*|cambi\w*|reemplaz\w*|sustitu\w*|redirig\w*|a[nñ]ad\w*|agreg\w*|crea\w*|implement\w*|unific\w*|armoniz\w*|actualiz\w*|edit\w*|escrib\w*|refactor\w*|mejor\w*|ajust\w*|renombr\w*|traduc\w*|integr\w*|poner|pon|fix\w*|add\w*|create\w*|update\w*|remove\w*|change\w*|write|build)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex ChangeStep();
     [GeneratedRegex(@"^([\s│|]*)(?:[├└]─+|[+|`\\]-{2,})\s*([^\s#←]+(?: [^\s#←(─-][^\s#←]*)*)")]
     private static partial Regex Branch();
     [GeneratedRegex(@"^([\w.-]+)[/\\]?$")]

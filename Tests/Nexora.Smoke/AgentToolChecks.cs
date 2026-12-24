@@ -206,6 +206,15 @@ internal static class AgentToolChecks
         var site = await Call("panel_browser", new { action = "check", url = "http://localhost:3000/" });
         require(seenPage.Text.StartsWith("Revisión visual") && seenPage.Text.Contains("Texto invisible") && site.Text.Contains("de 2 páginas") && site.Text.Contains("[/, contacto.html] Texto invisible")
             && (await Call("panel_browser", new { action = "check", url = "https://example.com/" })).Failed, "revisa cómo se ven todas las páginas de la web local y agrupa los fallos repetidos");
+        panel.Audit = """{"title":"Inicio","painted":true,"problems":[],"pages":["http://localhost:3000/index.html","http://localhost:3000/contacto.html"]}""";
+        var once = await Call("panel_browser", new { action = "check", url = "http://localhost:3000/" });
+        browser.Page = new FakePage { Audit = panel.Audit };
+        var noSite = await Call("panel_browser", new { action = "check" });
+        browser.LocalSite = folder => folder == state.WorkspacePath ? "http://localhost:9423/" : null;
+        var running = await Call("panel_browser", new { action = "check" });
+        browser.LocalSite = null;
+        browser.Page = panel;
+        require(once.Text.Contains("de 2 páginas") && noSite.Failed && noSite.Text.Contains("server_start") && !running.Failed && running.Text.Contains("sin fallos"), "check revisa la web que ya está en marcha sin abrirla antes y no cuenta dos veces la portada");
         panel.Audit = null;
         await Call("panel_browser", new { action = "open", url = "https://example.com/" });
         panel.Password = true;
@@ -428,6 +437,35 @@ internal static class AgentToolChecks
             (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
         var jumpNotes = jumping.Messages.Where(m => m.IsInternal && m.Content.Contains("Has dejado atrás")).ToList();
         require(jumpNotes.Count == 1 && jumpNotes[0].Content.Contains("sin empezarlos: Corregir modo claro.") && TaskBrief.Skipped("☑ a\n▶ b\n☐ c").Count == 0, "avisa una vez si el modelo se salta un paso de su lista");
+        // ---------- Motor: un paso no cuenta como hecho si no cambió nada
+        object[] Fixes(string first, string second, string third) => [new { text = "Corregir botones sin CSS", status = first }, new { text = "Quitar enlaces rotos", status = second }, new { text = "Revisar el resultado", status = third }];
+        async Task<(TaskConversation Thread, FixtureModel Model)> Work(string request, params string[] turns)
+        {
+            var thread = new TaskConversation { WorkspacePath = project, Messages = [new() { Content = request }] };
+            var model = new FixtureModel(new Queue<string>([.. turns, .. Enumerable.Repeat(Turn(new { content = "Listo." }), 6)]));
+            await new AgentEngine(new ChatCompletionClient(new HttpClient(model)), jumpTools, journal).ExecuteAsync(new AgentRun(thread.Id, request, RunProfile.From(state)), thread, state, false,
+                (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
+            return (thread, model);
+        }
+        var (claimed, _) = await Work("Arregla la web",
+            Tool("todo_write", new { items = Fixes("in_progress", "pending", "pending") }),
+            Tool("todo_write", new { items = Fixes("completed", "completed", "in_progress") }),
+            Tool("workspace_write_file", new { path = "botones.css", content = ".btn{color:#fff}" }),
+            Tool("todo_write", new { items = Fixes("completed", "completed", "completed") }));
+        var claimedLists = claimed.Messages.Where(m => m.ToolName == "todo_write").ToList();
+        require(claimedLists[1].Content.Contains("☐ Corregir botones sin CSS") && claimedLists[1].Content.Contains("☐ Quitar enlaces rotos") && claimedLists[1].Content.Contains("▶ Revisar el resultado")
+            && claimed.Messages.Count(m => m.IsInternal && m.Content.Contains("no has cambiado ningún archivo") && m.Content.Contains("Corregir botones sin CSS; Quitar enlaces rotos")) == 1, "un arreglo marcado sin cambiar ningún archivo vuelve a pendiente y se avisa");
+        require(claimedLists[2].Content.Split('☑').Length == 4, "tras cambiar el archivo, los pasos se aceptan como hechos");
+        var (insisted, _) = await Work("Arregla la web", Tool("todo_write", new { items = Fixes("in_progress", "pending", "pending") }),
+            Tool("todo_write", new { items = Fixes("completed", "pending", "pending") }), Tool("todo_write", new { intro = "Ya estaba.", items = Fixes("completed", "pending", "pending") }), Tool("todo_write", new { intro = "Ya estaba bien.", items = Fixes("completed", "pending", "pending") }));
+        require(insisted.Messages.Where(m => m.ToolName == "todo_write").Select(m => m.Content.Contains("☑ Corregir botones")).SequenceEqual([false, false, false, true]), "un paso que ya estaba bien no bloquea la lista: se avisa dos veces como mucho");
+        require(TaskBrief.NewlyDone("☑ Corregir footer\n▶ Corregir footer index\n☐ Revisar", "☑ Corregir footer\n▶ Corregir footer index\n☑ Revisar").Count == 0
+            && TaskBrief.NewlyDone("▶ Corregir el pie de página", "☑ Corregido el pie de página").Count == 1 && TaskBrief.NewlyDone(null, "☑ Corregir a").Count == 0 && !TaskBrief.IsChangeStep("Repetir check hasta cero fallos"), "solo se comprueban los pasos de cambio que estaban abiertos");
+        // ---------- Motor: leer sin parar no es avanzar
+        var (idleThread, _) = await Work("Arregla la web", [Tool("todo_write", new { items = Fixes("in_progress", "pending", "pending") }), .. Enumerable.Range(0, 12).Select(i => Tool("workspace_search", new { query = "botón " + i }))]);
+        var (asker, _) = await Work("Explica la web", [.. Enumerable.Range(0, 14).Select(i => Tool("workspace_search", new { query = "botón " + i }))]);
+        require(idleThread.Messages.Count(m => m.IsInternal && m.Content.Contains("rondas sin cambiar nada") && m.Content.Contains("«Corregir botones sin CSS» sigue sin hacer")) == 1
+            && !asker.Messages.Any(m => m.Content.Contains("rondas sin cambiar nada")), "si solo lee y hay un arreglo pendiente se le pide que edite; en una consulta no");
         // ---------- Motor: encargos grandes por etapas
         Put("etapas/app.js", "const etapa = 1;");
         require(TaskBrief.IsLarge("Desarrolla una página web completa." + new string('a', 2_600)) && TaskBrief.IsLarge("mi-web/\n" + string.Concat(Enumerable.Range(1, 9).Select(i => $"├── pagina{i}.html\n")))
