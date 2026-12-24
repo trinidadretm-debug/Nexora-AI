@@ -109,3 +109,7 @@ Abre **Configuración → Proveedores**, elige el servicio y pega su clave API s
 
 No se debe describir el producto como equivalente completo a Codex hasta implementar aislamiento de ejecución, edición revisable, compatibilidad robusta de proveedores y cobertura de pruebas/paquete.
 
+
+## Licencia
+
+[MIT](LICENSE)
