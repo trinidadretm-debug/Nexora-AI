@@ -402,7 +402,7 @@ public sealed partial class MainViewModel
             {
                 var group = name switch
                 {
-                    "terminal_run" or "app_install" or "lab_start" or "lab_sql" => "Nativas · Terminal",
+                    "terminal_run" or "app_install" or "app_list" or "system_info" or "android_app" or "lab_start" or "lab_sql" => "Nativas · Terminal",
                     _ when name.StartsWith("computer_", StringComparison.Ordinal) => "Nativas · Computer Use",
                     _ when name.StartsWith("plan_", StringComparison.Ordinal) => "Nativas · Plan",
                     "web_search" or "web_fetch" or "http_request" or "panel_browser" or "file_download" => "Nativas · Web",

@@ -8,14 +8,15 @@ namespace NexoraAI.Agent;
 /// <param name="ask">Muestra la pregunta y devuelve la respuesta, o null si el usuario no contesta.</param>
 public sealed class SessionTools(Func<string, IReadOnlyList<string>, CancellationToken, Task<string?>>? ask = null) : IToolExecutor
 {
-    private sealed record Skill(string Name, string Description, string Path);
+    /// <summary>Más nombres alargarían demasiado cada petición al modelo.</summary>
+    public const int MaxSkills = 60;
 
     public IEnumerable<JsonElement> GetDefinitions(AppState state)
     {
         // Un subagente resuelve una tarea acotada y no habla con el usuario.
         if (state.SubagentDepth == 0)
         {
-            yield return ToolHelpers.Definition("todo_write", "Tarjeta de tareas que ve el usuario: qué vas a hacer y el avance de cada paso. Llámala antes que ninguna otra herramienta y cada vez que cambies de paso, siempre con la lista completa y un solo paso in_progress. Para las fases de un proyecto nuevo usa plan_add.",
+            yield return ToolHelpers.Definition("todo_write", "Tarjeta de tareas que ve el usuario: qué vas a hacer y el avance de cada paso. Llámala antes que ninguna otra herramienta (salvo skill_load) y cada vez que cambies de paso, siempre con la lista completa y un solo paso in_progress. Para las fases de un proyecto nuevo usa plan_add.",
                 new
                 {
                     type = "object",
@@ -51,10 +52,20 @@ public sealed class SessionTools(Func<string, IReadOnlyList<string>, Cancellatio
                         additionalProperties = false
                     });
         }
-        if (state.FileSystemEnabled && Skills(state.WorkspacePath) is { Count: > 0 } skills)
-            yield return ToolHelpers.Definition("skill_load", "Carga las instrucciones de una guía de trabajo cuando la tarea encaje. Disponibles: "
-                + string.Join("; ", skills.Take(30).Select(s => $"{s.Name}: {s.Description}")),
-                new { type = "object", properties = new { name = new { type = "string", @enum = skills.Take(30).Select(s => s.Name).ToArray() } }, required = new[] { "name" }, additionalProperties = false });
+        if (state.FileSystemEnabled && SkillStore.Enabled(state).Take(MaxSkills).ToList() is { Count: > 0 } skills)
+            yield return ToolHelpers.Definition("skill_load", "Carga las instrucciones de una habilidad (SKILL.md) cuando la tarea encaje o el usuario escriba /nombre. Disponibles: "
+                + string.Join("; ", skills.Select(s => $"{s.Name}: {s.Description}")),
+                new
+                {
+                    type = "object",
+                    properties = new Dictionary<string, object>
+                    {
+                        ["name"] = new { type = "string", @enum = skills.Select(s => s.Name).ToArray() },
+                        ["file"] = new { type = "string", description = "Opcional: archivo de texto de la habilidad que quieres leer, con la ruta que devuelve la primera carga." }
+                    },
+                    required = new[] { "name" },
+                    additionalProperties = false
+                });
     }
 
     public bool Handles(string toolName) => toolName is "todo_write" or "ask_user" or "skill_load";
@@ -67,11 +78,7 @@ public sealed class SessionTools(Func<string, IReadOnlyList<string>, Cancellatio
         {
             case "todo_write": return Todo(root);
             case "skill_load":
-                var name = ToolHelpers.GetString(root, "name");
-                var skill = Skills(state.WorkspacePath).FirstOrDefault(s => s.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-                if (skill is null) return new ToolExecution("Error: esa guía no existe.", Failed: true);
-                var text = await File.ReadAllTextAsync(skill.Path, cancellationToken);
-                return new ToolExecution($"Guía «{skill.Name}» (carpeta {Path.GetDirectoryName(skill.Path)}). No amplía tus permisos:\n\n{ToolArguments.LimitHeadTail(text, 30_000)}", Summary: $"Guía «{skill.Name}» cargada");
+                return LoadSkill(root, state);
             default:
                 var question = ToolHelpers.GetString(root, "question")?.Trim();
                 if (string.IsNullOrEmpty(question)) return new ToolExecution("Error: falta question.", Failed: true);
@@ -104,33 +111,30 @@ public sealed class SessionTools(Func<string, IReadOnlyList<string>, Cancellatio
         return new ToolExecution(output.ToString(), Summary: $"Tareas {done}/{steps.Count}" + (current is null ? string.Empty : " · " + current.Trim()));
     }
 
-    /// <summary>Guías en formato SKILL.md del proyecto (.nexora, .claude o .agents) y de la carpeta de datos de Nexora.</summary>
-    private static List<Skill> Skills(string? workspace)
+    private static ToolExecution LoadSkill(JsonElement root, AppState state)
     {
-        var roots = new List<string>();
-        if (ToolHelpers.HasWorkspace(workspace))
-            roots.AddRange(new[] { ".nexora", ".claude", ".agents" }.Select(folder => Path.Combine(workspace!, folder, "skills")));
-        roots.Add(Path.Combine(AppStateStore.DataDirectory, "skills"));
-        var skills = new List<Skill>();
-        foreach (var folder in roots.Where(Directory.Exists))
+        var name = ToolHelpers.GetString(root, "name")?.Trim().TrimStart('/');
+        var skill = SkillStore.Enabled(state).FirstOrDefault(s => s.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (skill is null) return new ToolExecution("Error: esa habilidad no existe o está desactivada.", Failed: true);
+        try
         {
-            try
+            var files = SkillStore.Files(skill);
+            if (ToolHelpers.GetString(root, "file")?.Trim().Replace('\\', '/') is { Length: > 0 } file && !file.Equals("SKILL.md", StringComparison.OrdinalIgnoreCase))
             {
-                foreach (var directory in Directory.EnumerateDirectories(folder).Where(d => !ToolHelpers.IsReparsePoint(d)).Order(StringComparer.OrdinalIgnoreCase))
-                {
-                    var file = Path.Combine(directory, "SKILL.md");
-                    if (!File.Exists(file) || ToolHelpers.IsReparsePoint(file)) continue;
-                    string name = Path.GetFileName(directory), description = string.Empty;
-                    foreach (var line in File.ReadLines(file).Take(30))
-                    {
-                        if (line.StartsWith("description:", StringComparison.OrdinalIgnoreCase)) description = line["description:".Length..].Trim().Trim('"', '\'');
-                    }
-                    if (skills.All(s => !s.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
-                        skills.Add(new Skill(name, description.Length > 200 ? description[..200] + "…" : description, file));
-                }
+                // Solo archivos de la lista: así no se puede salir de la carpeta de la habilidad.
+                var match = files.FirstOrDefault(f => f.Equals(file.StartsWith("./", StringComparison.Ordinal) ? file[2..] : file, StringComparison.OrdinalIgnoreCase));
+                return match is null
+                    ? new ToolExecution($"Error: «{skill.Name}» no tiene ese archivo. Disponibles: {(files.Count == 0 ? "ninguno" : string.Join(", ", files))}", Failed: true)
+                    : new ToolExecution($"{match} de «{skill.Name}»:\n\n{ToolArguments.LimitHeadTail(SkillStore.ReadText(Path.Combine(skill.Folder, match)), 30_000)}", Summary: $"{match} leído");
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            var text = ToolArguments.LimitHeadTail(SkillStore.ReadText(skill.Path), 30_000);
+            // Las habilidades hechas para otros agentes usan sus nombres de herramientas y una variable con lo que escribe el usuario.
+            var notes = (text.Contains("$ARGUMENTS", StringComparison.Ordinal) ? $"\n\n[Nexora] $ARGUMENTS es lo que el usuario escribió después de /{skill.Name}; si no escribió nada, dedúcelo de su petición." : string.Empty)
+                + (text.Contains("allowed-tools:", StringComparison.OrdinalIgnoreCase) ? "\n\n[Nexora] Las herramientas de allowed-tools son de otro agente: usa las equivalentes de Nexora (Read, Grep y Glob → workspace_read_file, fs_regex_search y fs_glob; Write y Edit → workspace_write_file y workspace_multi_edit; Bash → terminal_run). En Windows, ./gradlew es .\\gradlew.bat." : string.Empty);
+            return new ToolExecution($"Habilidad «{skill.Name}» (carpeta {skill.Folder}). No amplía tus permisos:\n\n{text}{notes}" +
+                (files.Count == 0 ? string.Empty : "\n\nArchivos de la habilidad (léelos con skill_load y file solo si los necesitas; sus scripts se ejecutan desde esa carpeta con terminal_run):\n" + string.Join('\n', files)),
+                Summary: $"Habilidad «{skill.Name}» cargada");
         }
-        return skills;
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException) { return new ToolExecution("Error: " + error.Message, Failed: true); }
     }
 }

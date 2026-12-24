@@ -780,7 +780,8 @@ public sealed partial class MainPage : Page, IUiServices
     {
         var ctrl = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
             .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        if (e.Key == VirtualKey.Enter && ctrl)
+        if (!ctrl && HandleSkillMenuKey(e.Key)) e.Handled = true;
+        else if (e.Key == VirtualKey.Enter && ctrl)
         {
             e.Handled = true;
             if (ViewModel.SendCommand.CanExecute(null)) ViewModel.SendCommand.Execute(null);

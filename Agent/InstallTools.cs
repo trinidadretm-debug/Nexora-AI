@@ -91,7 +91,7 @@ public sealed class InstallTools : IToolExecutor
             : Fail($"winget terminó con el código 0x{code:X8}.\n{output}");
     }
 
-    private static async Task<(int Code, string Output)> WingetAsync(string[] arguments, TimeSpan timeout, CancellationToken token)
+    internal static async Task<(int Code, string Output)> WingetAsync(string[] arguments, TimeSpan timeout, CancellationToken token)
     {
         var start = new ProcessStartInfo("winget", arguments)
         {

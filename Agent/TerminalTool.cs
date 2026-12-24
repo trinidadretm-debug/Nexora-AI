@@ -74,7 +74,7 @@ public sealed partial class TerminalTool : IToolExecutor
             if (Directory.Exists(mysql)) candidates.AddRange(Directory.GetDirectories(mysql, "MySQL Server*").Select(d => Path.Combine(d, "bin")));
         }
         catch { }
-        return candidates.Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return candidates.Concat(AndroidSdk.ToolFolders).Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
     /// <summary>Texto para la descripción de las herramientas: qué hay disponible y cómo usar MySQL sin tocar el del usuario.</summary>
@@ -184,6 +184,7 @@ public sealed partial class TerminalTool : IToolExecutor
             var missing = ExtraToolPaths.Where(dir => !current.Split(';').Contains(dir, StringComparer.OrdinalIgnoreCase));
             start.Environment["PATH"] = string.Join(';', missing.Append(current));
         }
+        AndroidSdk.Apply(start.Environment, directory);
         ServerTool.ApplyLab(start.Environment, directory);
         switch (shell)
         {

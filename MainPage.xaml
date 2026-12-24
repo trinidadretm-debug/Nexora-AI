@@ -549,10 +549,14 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <!-- Más acciones: exportar / importar la configuración directamente -->
-                <Button Grid.Column="2" Style="{StaticResource FlatButton}" Width="38" Padding="0" ToolTipService.ToolTip="Más: exportar o importar la configuración" AutomationProperties.Name="Más acciones">
+                <Button Grid.Column="2" Style="{StaticResource FlatButton}" Width="38" Padding="0" ToolTipService.ToolTip="Más: habilidades, exportar o importar la configuración" AutomationProperties.Name="Más acciones">
                     <FontIcon Glyph="&#xE712;" FontSize="14" />
                     <Button.Flyout>
                         <MenuFlyout Placement="TopEdgeAlignedRight">
+                            <MenuFlyoutItem Text="Habilidades (SKILL.md)…" Click="Skills_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE82D;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutSeparator />
                             <MenuFlyoutItem Text="Exportar configuración…" Click="ExportConfig_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEDE1;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
@@ -719,6 +723,10 @@
             <!-- Composer -->
             <Border Grid.Row="5" Style="{StaticResource CardBorder}" Margin="28,0,28,16" MaxWidth="920" Padding="12,10,12,8">
                 <StackPanel Spacing="8">
+                    <!-- Habilidades: aparece al escribir «/» al principio del mensaje -->
+                    <Border x:Name="SkillMenu" Visibility="Collapsed" MaxHeight="232" CornerRadius="6" BorderThickness="1" BorderBrush="{ThemeResource SolLineStrong}" Background="{ThemeResource SolInset}">
+                        <ListView x:Name="SkillMenuList" SelectionMode="Single" IsItemClickEnabled="True" ItemClick="SkillMenu_ItemClick" IsTabStop="False" Padding="0,4" AutomationProperties.Name="Habilidades" />
+                    </Border>
                     <!-- Dictado en curso: lo que se va reconociendo -->
                     <Grid x:Name="DictationBar" ColumnSpacing="8" Visibility="Collapsed">
                         <Grid.ColumnDefinitions>
@@ -764,8 +772,8 @@
                         <Button Style="{StaticResource CircleButton}" Width="28" Height="28" CornerRadius="14" Background="Transparent" BorderThickness="1" BorderBrush="{ThemeResource SolLineStrong}"
                                 Foreground="{ThemeResource SolText}" Content="+" VerticalAlignment="Bottom" Margin="0,0,0,3" Command="{x:Bind ViewModel.AttachFilesCommand}" ToolTipService.ToolTip="Adjuntar archivos (@archivo)" />
                         <TextBox x:Name="PromptBox" Grid.Column="1" AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="220" MinHeight="36" BorderThickness="0" Background="Transparent"
-                                 PlaceholderText="Pide al agente crear, ejecutar o analizar…  (Ctrl+Enter envía · Ctrl+V pega imágenes · Esc detiene)" FontSize="13.5"
-                                 Text="{x:Bind ViewModel.PromptText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PreviewKeyDown="PromptBox_PreviewKeyDown" Paste="PromptBox_Paste" />
+                                 PlaceholderText="Pide al agente crear, ejecutar o analizar…  (Ctrl+Enter envía · / habilidades · Ctrl+V pega imágenes)" FontSize="13.5"
+                                 Text="{x:Bind ViewModel.PromptText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PreviewKeyDown="PromptBox_PreviewKeyDown" TextChanged="PromptBox_TextChanged" Paste="PromptBox_Paste" />
                         <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Bottom">
                             <!-- Dictado por micrófono: rojo mientras escucha -->
                             <Button x:Name="MicButton" Style="{StaticResource CircleButton}" Background="Transparent" BorderThickness="1" BorderBrush="{ThemeResource SolLineStrong}"

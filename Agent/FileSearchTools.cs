@@ -65,10 +65,12 @@ public sealed class FileSearchTools : IToolExecutor
         catch (ArgumentException error) { return "Error: expresión regular inválida. " + error.Message; }
         var glob = ToolHelpers.GetString(args, "glob");
         Regex? globRegex = string.IsNullOrWhiteSpace(glob) ? null
-            : new Regex("^" + Regex.Escape(glob).Replace(@"\*", ".*").Replace(@"\?", ".") + "$", RegexOptions.IgnoreCase);
+            : CodeTools.GlobPattern(glob);
         var max = Math.Clamp(ToolHelpers.GetInt(args, "max_results") ?? 100, 1, 500);
 
-        var files = EnumerateFiles(workspace, directory).Where(file => globRegex is null || globRegex.IsMatch(Path.GetFileName(file))).Take(50_000).ToList();
+        var files = EnumerateFiles(workspace, directory).Where(file => globRegex is null || globRegex.IsMatch(Path.GetRelativePath(workspace, file).Replace('\\', '/'))
+            // El modelo también escribe el filtro relativo a la carpeta que indicó.
+            || globRegex.IsMatch(Path.GetRelativePath(directory, file).Replace('\\', '/'))).Take(50_000).ToList();
         var results = new ConcurrentBag<(string File, int Line, string Text)>();
         var count = 0;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);

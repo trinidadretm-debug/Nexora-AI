@@ -1,0 +1,119 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace NexoraAI.Services;
+
+/// <summary>
+/// Lo que el usuario pidió en el hilo. El modelo solo recibe los últimos mensajes: sin esto, un encargo largo desaparece
+/// tras unas decenas de pasos y un «continúa» se queda sin saber qué había que hacer.
+/// </summary>
+internal static partial class TaskBrief
+{
+    /// <summary>Petición breve que remite a lo ya pedido: «continúa», «falta completar el prompt», «termina todo».</summary>
+    public static bool IsFollowUp(string? text) => text is not null && text.Trim().Length is > 0 and <= 200 && FollowUp().IsMatch(text);
+
+    /// <summary>Peticiones que no están en <paramref name="sent"/>, copiadas literalmente, y la lista de tareas si tampoco está.</summary>
+    public static string Pinned(IReadOnlyList<ConversationMessage> messages, IReadOnlySet<ConversationMessage> sent, int maxChars)
+    {
+        var requests = messages.Where(m => m is { Role: "user", IsInternal: false } && !sent.Contains(m) && !OnlyContinue().IsMatch(m.Content)).Select(m => m.Content.ReplaceLineEndings("\n").Trim()).Where(t => t.Length > 0).ToList();
+        var result = new StringBuilder();
+        if (requests.Count > 0)
+        {
+            var keep = new string?[requests.Count];
+            // El encargo principal es el más largo: tiene prioridad. El resto del espacio es para lo más reciente.
+            var main = requests.IndexOf(requests.MaxBy(t => t.Length)!);
+            var left = maxChars;
+            void Take(int index, int limit)
+            {
+                if (limit < 200 && requests[index].Length > limit) return;
+                keep[index] = ToolArguments.LimitHeadTail(requests[index], limit);
+                left -= Math.Min(requests[index].Length, limit);
+            }
+            Take(main, requests.Count == 1 ? left : left * 3 / 4);
+            for (var i = requests.Count - 1; i >= 0; i--) if (i != main) Take(i, Math.Min(left, 4_000));
+            result.AppendLine("Peticiones del usuario en este hilo, copiadas literalmente y en orden. Siguen vigentes aunque ya no veas el resto de la conversación; si dos se contradicen, manda la más reciente:");
+            foreach (var text in keep.Where(t => t is not null)) result.AppendLine("<peticion>").AppendLine(text).AppendLine("</peticion>");
+        }
+        if (LastTodo(messages) is { } todo && !sent.Contains(todo) && OpenSteps(todo.Content).Count > 0)
+            result.AppendLine("Última lista de tareas, con pasos sin terminar:").AppendLine(ToolArguments.LimitHeadTail(todo.Content.Trim(), 3_000));
+        return result.ToString().TrimEnd();
+    }
+
+    /// <summary>Rutas del último árbol de carpetas que escribió el usuario (├── css/ …); las carpetas acaban en «/». Vacío si no dio ninguno.</summary>
+    public static (string? Root, List<string> Paths) Structure(IReadOnlyList<ConversationMessage> messages)
+    {
+        foreach (var message in messages.Reverse().Where(m => m is { Role: "user", IsInternal: false }))
+        {
+            if (!message.Content.Contains("──", StringComparison.Ordinal) && !message.Content.Contains("--", StringComparison.Ordinal)) continue;
+            var paths = new List<string>();
+            var parents = new List<string>();
+            string? root = null, previous = null;
+            foreach (var line in message.Content.ReplaceLineEndings("\n").Split('\n'))
+            {
+                var branch = Branch().Match(line);
+                if (!branch.Success)
+                {
+                    if (line.Trim(' ', '\t', '│', '|').Length > 0) previous = line.Trim();
+                    continue;
+                }
+                if (paths.Count == 0) root = previous is not null && RootFolder().Match(previous) is { Success: true } folder ? folder.Groups[1].Value : null;
+                var depth = branch.Groups[1].Value.Replace("\t", "    ").Length / 4;
+                var name = branch.Groups[2].Value.Trim().TrimStart('/');
+                if (name.Length == 0 || name.Contains("..") || name.IndexOfAny(Path.GetInvalidPathChars()) >= 0) continue;
+                if (depth > parents.Count) depth = parents.Count;
+                parents.RemoveRange(depth, parents.Count - depth);
+                // Una carpeta escrita sin barra final se reconoce porque tiene algo dentro.
+                if (depth > 0 && paths.IndexOf(string.Concat(parents).TrimEnd('/')) is >= 0 and var parent) paths[parent] += "/";
+                paths.Add(string.Concat(parents) + name);
+                parents.Add(name.TrimEnd('/') + "/");
+            }
+            if (paths.Count >= 3) return (root, paths.Distinct(StringComparer.OrdinalIgnoreCase).ToList());
+        }
+        return (null, []);
+    }
+
+    /// <summary>Lo que pide la estructura del usuario y todavía no existe en el proyecto.</summary>
+    public static List<string> Missing(IReadOnlyList<ConversationMessage> messages, string? workspace)
+    {
+        if (string.IsNullOrWhiteSpace(workspace) || !Directory.Exists(workspace)) return [];
+        var (root, paths) = Structure(messages);
+        // El árbol puede empezar en la carpeta del proyecto o en una subcarpeta con ese nombre.
+        var bases = new List<string> { workspace };
+        if (root is not null && Directory.Exists(Path.Combine(workspace, root))) bases.Insert(0, Path.Combine(workspace, root));
+        bool Exists(string path) => bases.Any(b => path.EndsWith('/') ? Directory.Exists(Path.Combine(b, path)) : File.Exists(Path.Combine(b, path)) || Directory.Exists(Path.Combine(b, path)));
+        return paths.Where(path => !Exists(path)).ToList();
+    }
+
+    /// <summary>Espacio que ocuparían las peticiones, para reservarlo antes de repartir el historial.</summary>
+    public static int Size(IEnumerable<ConversationMessage> messages) => messages.Where(m => m is { Role: "user", IsInternal: false }).Sum(m => m.Content.Length + 25);
+
+    public static ConversationMessage? LastTodo(IReadOnlyList<ConversationMessage> messages) =>
+        messages.LastOrDefault(m => m is { Role: "tool", ToolName: "todo_write" } && !m.Content.StartsWith("Error", StringComparison.Ordinal));
+
+    public static List<string> OpenSteps(string todo) => todo.Split('\n').Select(line => line.Trim()).Where(line => line.StartsWith('▶') || line.StartsWith('☐')).Select(line => line[1..].Trim()).ToList();
+
+    /// <summary>Pasos sin terminar que ya no aparecen, ni siquiera redactados de otra forma, en la lista nueva.</summary>
+    public static List<string> Dropped(IEnumerable<string> open, string todo)
+    {
+        var current = todo.Split('\n').Select(line => line.Trim()).Where(line => line.Length > 1 && line[0] is '▶' or '☐' or '☑').Select(line => Words(line[1..])).ToList();
+        return open.Where(step =>
+        {
+            var words = Words(step);
+            return words.Count > 0 && !current.Any(other => words.Count(other.Contains) * 2 >= words.Count);
+        }).ToList();
+    }
+
+    /// <summary>Raíces de las palabras con significado: «crear las páginas» y «creando páginas» cuentan como lo mismo.</summary>
+    private static HashSet<string> Words(string text) => Word().Matches(text.ToLowerInvariant()).Select(m => m.Value).Where(w => w.Length > 3).Select(w => w[..Math.Min(5, w.Length)]).ToHashSet();
+
+    [GeneratedRegex(@"\b(?:contin\w*|sigue|sigas|seguir|prosig\w*|retoma\w*|reanud\w*|complet\w*|falta\w*|termin\w*|acaba\w*|resto|pendiente\w*|continue|finish|remaining|missing|complete)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex FollowUp();
+    [GeneratedRegex(@"^\W*(?:contin[uú]\w*|sigue|dale|adelante|ok|okay|vale|s[ií]|gracias|continue|go on)\W*$", RegexOptions.IgnoreCase)]
+    private static partial Regex OnlyContinue();
+    [GeneratedRegex(@"^([\s│|]*)(?:[├└]─+|[+|`\\]-{2,})\s*([^\s#←]+(?: [^\s#←(─-][^\s#←]*)*)")]
+    private static partial Regex Branch();
+    [GeneratedRegex(@"^([\w.-]+)[/\\]?$")]
+    private static partial Regex RootFolder();
+    [GeneratedRegex(@"[\p{L}\p{N}.]+")]
+    private static partial Regex Word();
+}

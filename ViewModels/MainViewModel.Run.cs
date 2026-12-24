@@ -45,7 +45,8 @@ public sealed partial class MainViewModel
     [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task SendAsync()
     {
-        var prompt = PromptText.Trim();
+        // El cuadro de texto separa las líneas con \r: sin normalizar, listas y árboles de carpetas llegan en una sola línea.
+        var prompt = PromptText.ReplaceLineEndings("\n").Trim();
         var files = Attachments.Where(a => a.IsFile).Select(a => a.Path).ToList();
         var images = Attachments.Where(a => a.IsImage).Select(a => a.Path).ToList();
         if (prompt.Length == 0 && images.Count == 0) return;
@@ -603,6 +604,9 @@ public sealed partial class MainViewModel
             "lab_sql" => ($"sql> {Arg("sql")}", ToolCategory.Execute),
             "panel_browser" => ($"navegador> {Arg("action")} {Arg("url")}".TrimEnd(), ToolCategory.Execute),
             "app_install" => ($"winget> {Arg("action")} {Arg("id") ?? Arg("query")}", ToolCategory.Execute),
+            "android_app" => ($"android> {Arg("action")} {Arg("apk") ?? Arg("text") ?? Arg("key") ?? Arg("direction")}".TrimEnd(), ToolCategory.Execute),
+            "app_list" => ($"aplicaciones> {Arg("action")} {Arg("query")}".TrimEnd(), ToolCategory.Read),
+            "system_info" => ("sistema> estado del PC", ToolCategory.Read),
             "file_download" => ($"descarga> {Arg("url")} → {Arg("path")}", ToolCategory.Edit),
             "image_generate" => ($"imagen> {Arg("path")}", ToolCategory.Edit),
             "todo_write" => ("tareas", ToolCategory.Other),

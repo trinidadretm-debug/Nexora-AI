@@ -36,6 +36,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly RunJournal _journal = new(AppStateStore.DataDirectory);
     private readonly TerminalTool _terminal = new();
     private readonly ServerTool _servers = new();
+    private readonly AndroidTool _android = new();
     private readonly PlanTools _planTools;
     private readonly ModelCatalogClient _catalog = new();
     private readonly CancellationTokenSource _lifetime = new();
@@ -60,12 +61,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _tools.Extensions.Add(new WebTools());
         _tools.Extensions.Add(BrowserTools);
         _tools.Extensions.Add(new InstallTools());
+        _tools.Extensions.Add(new SystemTools());
+        _tools.Extensions.Add(_android);
         _tools.Extensions.Add(new ImageTools());
         _tools.Extensions.Add(new ProjectInspector());
         _tools.Extensions.Add(_terminal);
         _tools.Extensions.Add(_servers);
         // Por si Nexora se cierra sin pasar por DisposeAsync: no dejar servidores huérfanos.
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => _servers.StopAll();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => { _servers.StopAll(); _android.Dispose(); };
         _tools.Extensions.Add(_planTools);
         _tools.Extensions.Add(Mcp);
         // Subagentes: usan el mismo motor y las mismas herramientas con otro proveedor o modelo.
@@ -443,6 +446,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _cts?.Cancel();
         _servers.StopAll();
         StopWorkspaceWatch();
+        _android.Dispose();
         await Mcp.DisposeAsync();
         _hardware?.Dispose();
     }

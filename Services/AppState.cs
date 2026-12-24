@@ -49,6 +49,8 @@ public sealed class AppState
     public bool SubagentsEnabled { get; set; } = true;
     /// <summary>El agente puede buscar y leer páginas de Internet y probar APIs locales (web_search, web_fetch, http_request).</summary>
     public bool WebEnabled { get; set; } = true;
+    /// <summary>Habilidades (SKILL.md) que el usuario ha desactivado, por nombre.</summary>
+    public List<string> DisabledSkills { get; set; } = [];
     /// <summary>0 en el agente principal; 1 dentro de un subagente (no puede crear más subagentes). No se guarda.</summary>
     [JsonIgnore] public int SubagentDepth { get; set; }
 

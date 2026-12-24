@@ -151,6 +151,7 @@ internal static class AgentToolChecks
         require(!Names(state).Contains("skill_load"), "skill_load no aparece si no hay guías");
         Put(".claude/skills/pruebas/SKILL.md", "---\nname: pruebas\ndescription: Cómo probar\n---\nEjecuta npm test.");
         require(Names(state).Contains("skill_load") && (await Call("skill_load", new { name = "pruebas" })).Text.Contains("Ejecuta npm test."), "skill_load carga las guías del proyecto");
+        await CheckSkillsAsync(dir, state, require, Names, (name, value) => Call(name, value), native);
         var reader2 = Names(Settings("safe"));
         var offline = Settings("full");
         offline.WebEnabled = false;
@@ -192,7 +193,7 @@ internal static class AgentToolChecks
 
         // ---------- Navegador integrado, instalación y descargas
         var browser = new BrowserTools();
-        native.Extensions.AddRange([browser, new InstallTools()]);
+        native.Extensions.AddRange([browser, new InstallTools(), new SystemTools()]);
         require(!native.GetToolDefinitions(state).Any(d => d.GetRawText().Contains("panel_browser")), "sin panel no se ofrece el navegador integrado");
         var panel = new FakePage();
         browser.Page = panel;
@@ -215,6 +216,36 @@ internal static class AgentToolChecks
         require((await Call("app_install", new { action = "install", id = "jqlang.jq" })).Text.Contains("rechazó"), "no se instala nada sin permiso");
         approve = true;
         require(InstallTools.Clean("   - \r   \\ \r  ██▒▒  1 MB / 2 MB\r\nInstalado correctamente") == "Instalado correctamente", "la salida de winget se limpia de barras de progreso");
+
+        // ---------- Aplicaciones instaladas y estado del PC
+        asked.Clear();
+        approve = false;
+        require((await Call("app_list", new { action = "search" })).Text.Contains("rechazó"), "no se comparte la lista de aplicaciones sin permiso");
+        approve = true;
+        var installed = await Call("app_list", new { action = "search", sort = "size" });
+        var system = await Call("system_info", new { });
+        require(!installed.Failed && installed.Text.Contains("aplicaciones (nombre") && !system.Failed && system.Text.Contains("Windows:") && system.Text.Contains("libres de") && system.Text.Contains("Memoria: ") && !system.Text.Contains("Memoria: 0 ") && asked.Count == 2, "consulta las aplicaciones y el sistema con un solo permiso por sesión");
+        // Se analiza una aplicación real cualquiera del equipo; la elegida depende de cada PC.
+        var sample = SystemTools.Find(string.Empty).Where(a => a.Folder is not null && a.Program is not null && a.Size < 500_000_000).MinBy(a => a.Size);
+        if (sample is not null)
+        {
+            var analyzed = await Call("app_list", new { action = "analyze", query = sample.Name });
+            require(analyzed.Text.Contains("## " + sample.Name) && analyzed.Text.Contains("Firma digital:") && !analyzed.Text.Contains("no se pudo comprobar"), "analiza a fondo una aplicación instalada");
+        }
+        require((await Call("app_list", new { action = "analyze" })).Failed && (await Call("app_list", new { action = "borrar", query = "xx" })).Failed
+            && (await Call("app_list", new { action = "search", query = "zz-no-existe-zz" })).Text.StartsWith("No hay ninguna"), "app_list rechaza acciones desconocidas y dice si no hay coincidencias");
+        require(!Names(new AppState { TerminalEnabled = false }).Contains("app_list"), "sin terminal no se ofrecen los datos del equipo");
+
+        // ---------- Android: lectura de la pantalla y texto que llega a la consola del dispositivo
+        var phone = AndroidTool.Parse("""
+            basura<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node class="android.widget.FrameLayout" text="" bounds="[0,0][1080,2400]">
+            <node class="android.widget.TextView" text="Total: 0" bounds="[0,100][200,200]" /><node class="android.widget.EditText" text="secreto" password="true" clickable="true" bounds="[0,200][200,300]" />
+            <node class="android.view.View" text="" clickable="true" bounds="[100,300][300,500]"><node class="android.widget.TextView" text="Sumar" bounds="[150,350][250,450]" /></node></node></hierarchy>UI hierchary dumped to: /dev/tty
+            """);
+        require(phone.Count == 3 && phone[0] is { Kind: "texto", Text: "Total: 0" } && phone[1].Text == "campo de contraseña" && phone[2] is { Text: "Sumar", X: 200, Y: 400 }, "la pantalla de Android se lee sin contraseñas y con el centro de cada botón");
+        require(AndroidTool.Quote("a b'; rm $X") == "'a%sb'\\'';%srm%s$X'", "el texto escrito en Android no se interpreta como órdenes");
+        if (AndroidSdk.Adb is not null)
+            require((await new AndroidTool().ExecuteAsync(new() { Id = "x", Function = new() { Name = "android_app", Arguments = JsonSerializer.Serialize(new { action = "install", apk = "nota.txt" }) } }, state, (_, _) => Task.FromResult(true), CancellationToken.None)).Failed, "Android solo instala archivos .apk del proyecto");
 
         // ---------- Imágenes generadas en este equipo
         foreach (var kind in new[] { "llamadesk", "openai", "a1111" })
@@ -279,6 +310,52 @@ internal static class AgentToolChecks
             (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
         require(workRun.Status == "answered" && script.RequestBodies.Count == 4 && script.RequestBodies[0].Contains("todo_write con una frase inicial") && work.Messages.Count(m => m.IsInternal && m.Content.Contains("pasos sin completar: Revisar")) == 1,
             "el agente recibe la forma de trabajar y recibe un solo aviso si deja pasos abiertos");
+
+        // ---------- Motor: el encargo original no se pierde en hilos largos ni al cerrar y abrir la aplicación
+        var longThread = new TaskConversation { WorkspacePath = project, Summary = "Se creó index.html.", SummarizedCount = 300 };
+        var order = "Crea la web completa.\n" + string.Concat(Enumerable.Range(1, 400).Select(i => $"- Requisito número {i} del sitio\n")) + "Páginas: index.html, hogar.html y ENTREGA-FINAL.zip";
+        longThread.Messages.Add(new() { Content = order });
+        longThread.Messages.Add(new() { Role = "tool", ToolName = "todo_write", ToolCallId = "t", Content = "Voy a crear la web.\n☑ Crear index.html\n▶ Corregir estilos de tarjetas\n☐ Crear las páginas que faltan\n" });
+        for (var i = 0; i < 400; i++) longThread.Messages.Add(new() { Role = "assistant", Content = $"Paso {i}" });
+        longThread.Messages.Add(new() { Content = "faltan páginas como hogar.html" });
+        for (var i = 0; i < 60; i++) longThread.Messages.Add(new() { Role = "assistant", Content = $"Detalle {i} " + new string('x', 300) });
+        longThread.Messages.Add(new() { Content = "continúa" });
+        var reopened = JsonSerializer.Deserialize<TaskConversation>(JsonSerializer.Serialize(longThread))!;
+        var kept = AgentEngine.RecentHistory(reopened);
+        require(kept[0].Content.Contains(order) && kept[0].Content.Contains("faltan páginas como hogar.html") && kept[0].Content.Contains("☐ Crear las páginas que faltan") && kept[^1].Content == "continúa",
+            "tras cerrar y abrir, «continúa» conserva el encargo literal, las peticiones siguientes y las tareas pendientes");
+        var tight = AgentEngine.RecentHistory(reopened, 12_000, 3_000);
+        require(tight[0].Content.Contains("Crea la web completa") && tight[0].Content.Contains("ENTREGA-FINAL.zip") && tight.Sum(m => m.Content.Length) < 14_000 && tight[^1].Content == "continúa", "con poco contexto el encargo se recorta por el centro y el historial sigue cabiendo");
+        var shortThread = new TaskConversation { Messages = [new() { Content = "Hola" }, new() { Role = "assistant", Content = "Hola." }, new() { Content = "Suma 2 y 2" }] };
+        require(AgentEngine.RecentHistory(shortThread).Count == 3, "en conversaciones cortas no se repite nada");
+
+        static string Tool(string name, object args) => Turn(new { content = "", tool_calls = new[] { new { id = Guid.NewGuid().ToString("N"), type = "function", function = new { name, arguments = JsonSerializer.Serialize(args) } } } });
+        var forgetful = new FixtureModel(new Queue<string>([
+            Tool("todo_write", new { items = new[] { new { text = "Corregir estilos de las tarjetas", status = "in_progress" } } }),
+            Tool("workspace_write_file", new { path = "tarjetas.css", content = ".tarjeta{color:red}" }),
+            Tool("todo_write", new { items = new[] { new { text = "Corregir estilos de las tarjetas", status = "completed" } } }),
+            Turn(new { content = "Listo." }), Turn(new { content = "Listo." }), Turn(new { content = "Listo." }), Turn(new { content = "Falta hogar.html." })]));
+        var resumedRun = new AgentRun(reopened.Id, "continúa", RunProfile.From(state));
+        await new AgentEngine(new ChatCompletionClient(new HttpClient(forgetful)), native, journal).ExecuteAsync(resumedRun, reopened, state, false,
+            (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
+        require(forgetful.RequestBodies[0].Contains("ENTREGA-FINAL.zip") && forgetful.RequestBodies[0].Contains("Es una continuaci"), "el modelo recibe el encargo completo al continuar");
+        require(reopened.Messages.Count(m => m.IsInternal && m.Content.Contains("ya no incluye estos pasos") && m.Content.Contains("Crear las páginas que faltan")) == 1, "avisa una vez si el modelo borra de su lista un paso sin terminar");
+        require(reopened.Messages.Count(m => m.IsInternal && m.Content.StartsWith("Antes de terminar, compara")) == 1 && reopened.Messages[^1].Content == "Falta hogar.html.", "antes de terminar compara lo hecho con lo pedido");
+        require(TaskBrief.IsFollowUp("falta completar el promot dado. analizar y completar todo") && !TaskBrief.IsFollowUp("Suma 2 y 2") && TaskBrief.Dropped(["Crear las páginas que faltan"], "▶ Creando páginas que faltan").Count == 0, "reconoce las continuaciones y los pasos redactados de otra forma");
+        // Los saltos «\r» son los que envía el cuadro de texto de Windows.
+        var tree = "así:\rmi-web/\r│\r├── index.html\r├── hogar.html   # tienda\r│\r├── assets/\r│   ├── css/\r│   │   └── style.css\r│   ├── images\r│   │   └── logo.svg\r│   └── fonts/\r│\r└── README.md";
+        var structure = TaskBrief.Structure([new() { Content = tree }, new() { Content = "continúa -- por favor" }]);
+        require(structure.Root == "mi-web" && string.Join("|", structure.Paths) == "index.html|hogar.html|assets/|assets/css/|assets/css/style.css|assets/images/|assets/images/logo.svg|assets/fonts/|README.md", "entiende el árbol de carpetas que escribe el usuario");
+        Put("sitio/index.html", "<h1>x</h1>"); Put("sitio/assets/css/style.css", "a{}");
+        require(string.Join("|", TaskBrief.Missing([new() { Content = tree }], Path.Combine(project, "sitio"))) == "hogar.html|assets/images/|assets/images/logo.svg|assets/fonts/|README.md", "sabe qué falta de esa estructura en el disco");
+        var structured = new TaskConversation { WorkspacePath = project, Messages = [new() { Content = tree }] };
+        var builder = new FixtureModel(new Queue<string>([Tool("workspace_write_file", new { path = "index.html", content = "<h1>Hola</h1>" }), Turn(new { content = "Listo." }), Turn(new { content = "Listo." }), Turn(new { content = "Listo." }), Turn(new { content = "Listo." })]));
+        await new AgentEngine(new ChatCompletionClient(new HttpClient(builder)), native, journal).ExecuteAsync(new AgentRun(structured.Id, tree, RunProfile.From(state)), structured, state, false,
+            (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
+        require(builder.RequestBodies[0].Contains("hogar.html, assets/") && structured.Messages.Count(m => m.IsInternal && m.Content.Contains("no existen en el disco: hogar.html")) == 1, "recuerda en cada paso lo que falta de la estructura y no termina sin revisarla");
+        Put("web/js/app.js", "const claveUnica = 1;");
+        require((await Call("fs_regex_search", new { pattern = "claveUnica", glob = "web/js/app.js" })).Text.Contains("app.js") && (await Call("fs_regex_search", new { pattern = "claveUnica", glob = "*.{html,js}" })).Text.Contains("app.js")
+            && (await Call("fs_regex_search", new { pattern = "claveUnica", directory = "web", glob = "js/*.js" })).Text.Contains("app.js"), "la búsqueda admite filtros con carpetas y varias extensiones");
 
         // ---------- Motor: normas del proyecto e imágenes
         Put("AGENTS.md", "Usa siempre tabuladores.");
@@ -428,5 +505,87 @@ internal static class AgentToolChecks
                 : new { content = "Es un píxel." };
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(new { choices = new[] { new { message } } }), Encoding.UTF8, "application/json") };
         }
+    }
+
+    private static async Task CheckSkillsAsync(string dir, AppState state, Action<bool, string> require, Func<AppState, IReadOnlySet<string>> names, Func<string, object, Task<ToolExecution>> call, AgentToolService native)
+    {
+        require(SkillStore.Describe("---\nname: a\ndescription: >-\n  Primera parte\n  y segunda.\nlicense: MIT\n---\nTexto") == "Primera parte y segunda."
+            && SkillStore.Describe("---\ndescription: \"Dice \\\"hola\\\"\"\n---\n") == "Dice \"hola\"" && SkillStore.Describe("# Título\n\nHaz esto.") == "Haz esto.", "las descripciones de SKILL.md se leen en una línea, en bloque o del texto");
+        require(SkillStore.Slug("Revisión de PHP ") == "revision-de-php" && SkillStore.Slug("../x") == "x" && SkillStore.Slug("CON") == "con-skill", "el nombre de una habilidad siempre es una carpeta válida");
+
+        var source = Path.Combine(dir, "origen-skills");
+        void Put(string path, string text) { var full = Path.Combine(source, path); Directory.CreateDirectory(Path.GetDirectoryName(full)!); File.WriteAllText(full, text); }
+        Put("coleccion/informes/SKILL.md", "---\nname: informes\ndescription: Crear informes\n---\nLee docs/estilo.md.");
+        Put("coleccion/informes/docs/estilo.md", "Usa títulos cortos.");
+        Put("coleccion/otra/SKILL.md", "Traduce los textos.");
+        Put("Mi Guía.md", "Responde con ejemplos.");
+        void Add(string path) { using var import = SkillStore.Open(path); SkillStore.Install(import); }
+        Add(Path.Combine(source, "coleccion"));
+        Add(Path.Combine(source, "Mi Guía.md"));
+        var own = SkillStore.List(null);
+        require(own.Select(s => s.Name).SequenceEqual(["informes", "mi-guia", "otra"]) && own.All(s => s.Own), "se añaden habilidades desde una carpeta o un .md");
+        var loaded = await call("skill_load", new { name = "/informes" });
+        require(loaded.Text.Contains("docs/estilo.md") && (await call("skill_load", new { name = "informes", file = "docs/estilo.md" })).Text.Contains("títulos cortos"), "el agente lee los archivos que acompañan a la habilidad");
+        require((await call("skill_load", new { name = "informes", file = "../otra/SKILL.md" })).Failed, "skill_load no sale de la carpeta de la habilidad");
+        state.DisabledSkills = ["informes"];
+        require((await call("skill_load", new { name = "informes" })).Failed && names(state).Contains("skill_load"), "una habilidad desactivada no se puede cargar");
+        state.DisabledSkills = [];
+
+        var zip = Path.Combine(dir, "habilidad.zip");
+        using (var archive = System.IO.Compression.ZipFile.Open(zip, System.IO.Compression.ZipArchiveMode.Create))
+        {
+            using var writer = new StreamWriter(archive.CreateEntry("repo-main/skills/informes/SKILL.md").Open());
+            writer.Write("---\nname: informes\ndescription: Nueva\n---\nVersión 2");
+        }
+        using (var import = SkillStore.Open(zip)) { require(import.Existing.Single() == "informes", "avisa antes de reemplazar una habilidad"); SkillStore.Install(import); }
+        require((await call("skill_load", new { name = "informes" })).Text.Contains("Versión 2") && SkillStore.Files(SkillStore.List(null)[0]).Count == 0, "un .zip añade o reemplaza la habilidad completa");
+        var evil = Path.Combine(dir, "malo.zip");
+        using (var archive = System.IO.Compression.ZipFile.Open(evil, System.IO.Compression.ZipArchiveMode.Create)) archive.CreateEntry("../../fuera/SKILL.md").Open().Dispose();
+        var rejected = 0;
+        foreach (var bad in new[] { evil, Path.Combine(source, "vacia") })
+        {
+            if (bad != evil) Directory.CreateDirectory(bad);
+            try { Add(bad); } catch (InvalidDataException) { rejected++; }
+        }
+        require(rejected == 2, "se rechazan los zip con rutas externas y las carpetas sin SKILL.md");
+        using (var pasted = SkillStore.OpenText("```markdown\r\n---\r\nname: Pegada\r\ndescription: Desde el portapapeles\r\n---\r\n```js\r\nx\r\n```\r\nFin\r\n```", " ")) SkillStore.Install(pasted);
+        using (var named = SkillStore.OpenText("Solo instrucciones", "Mi nombre")) SkillStore.Install(named);
+        var nameless = false;
+        try { SkillStore.OpenText("Solo instrucciones", null).Dispose(); } catch (InvalidDataException) { nameless = true; }
+        require(nameless && SkillStore.List(null).Any(s => s.Name == "mi-nombre") && SkillStore.List(null).Single(s => s.Name == "pegada") is { Description: "Desde el portapapeles" } copy
+            && File.ReadAllText(copy.Path).StartsWith("---\nname") && File.ReadAllText(copy.Path).EndsWith("```\nFin\n"), "se puede pegar el código de un SKILL.md");
+        SkillStore.Save("propia", SkillStore.Compose("propia", "Usar con \"PHP\": siempre", "Paso 1"));
+        require(SkillStore.List(null).Single(s => s.Name == "propia").Description == "Usar con \"PHP\": siempre", "una habilidad creada en Nexora conserva su descripción");
+        foreach (var skill in SkillStore.List(null)) SkillStore.Remove(skill);
+        require(SkillStore.List(null).Count == 0, "quitar deja vacía la lista de habilidades propias");
+        // Habilidades incluidas: se comprueban las del repositorio.
+        var folder = new DirectoryInfo(AppContext.BaseDirectory);
+        while (folder is not null && !File.Exists(Path.Combine(folder.FullName, "NexoraAI.csproj"))) folder = folder.Parent;
+        var original = SkillStore.BundledFolder;
+        SkillStore.BundledFolder = Path.Combine(folder!.FullName, "Assets", "Skills");
+        try
+        {
+            var bundled = SkillStore.List(null);
+            var known = native.GetToolDefinitions(new AppState { WorkspacePath = dir, PermissionMode = "full", ComputerUseEnabled = true }).Select(d => d.GetProperty("function").GetProperty("name").GetString()!).ToHashSet();
+            // Dependen del equipo, de la interfaz o del motor y no siempre están en la prueba.
+            known.UnionWith(["image_generate", "panel_browser", "subagent_run", "ask_user", "plan_add", "workspace_run_check", "server_start", "server_logs", "lab_start", "lab_sql", "project_detect", "http_request", "app_install", "app_list", "system_info", "android_app", "web_fetch", "web_search"]);
+            var every = new AppState { WorkspacePath = dir, PermissionMode = "full", ComputerUseEnabled = true, TerminalEnabled = true, WebEnabled = true };
+            foreach (var executor in new IToolExecutor[] { new DesktopTools(null!), new TerminalTool(), new InstallTools() })
+                known.UnionWith(executor.GetDefinitions(every).Select(d => d.GetProperty("function").GetProperty("name").GetString()!));
+            var unknown = bundled.SelectMany(s => System.Text.RegularExpressions.Regex.Matches(File.ReadAllText(s.Path), @"`((?:android|workspace|fs|code|git|web|plan|panel|lab|server|image|app|computer|skill|subagent|project|http|ask|view|terminal|file)_[a-z_]+)`").Select(m => m.Groups[1].Value)).Where(t => !known.Contains(t)).Distinct().ToList();
+            require(bundled.Count is >= 25 and <= SessionTools.MaxSkills && bundled.All(s => s.Bundled && !s.Own && s.Description.Length is > 30 and < 300 && SkillStore.Slug(s.Name) == s.Name), $"Nexora incluye {bundled.Count} habilidades con descripción");
+            require(unknown.Count == 0, "las habilidades incluidas solo citan herramientas que existen" + string.Concat(unknown.Select(u => " " + u)));
+            var foreign = await call("skill_load", new { name = "fullstack-app-builder" });
+            require(foreign.Text.Contains("$ARGUMENTS es lo que el usuario escribió después de /fullstack-app-builder") && foreign.Text.Contains("Bash → terminal_run") && !(await call("skill_load", new { name = "debug" })).Text.Contains("[Nexora]"), "las habilidades de otros agentes se adaptan a Nexora");
+            SkillStore.Save("commit", SkillStore.Compose("commit", "Mi forma de hacer commits", "Uno"));
+            require(SkillStore.List(null).Single(s => s.Name == "commit") is { Own: true, Description: "Mi forma de hacer commits" } && SkillStore.List(null).Count == bundled.Count, "una habilidad propia sustituye a la incluida");
+            SkillStore.Remove(SkillStore.List(null).Single(s => s.Name == "commit"));
+            require(SkillStore.List(null).Single(s => s.Name == "commit").Bundled, "al quitar la propia vuelve la incluida");
+            var removed = false;
+            try { SkillStore.Remove(bundled[0]); } catch (InvalidOperationException) { removed = true; }
+            require(removed && Directory.Exists(bundled[0].Folder), "las habilidades incluidas no se pueden borrar");
+        }
+        finally { SkillStore.BundledFolder = original; }
+        require(SkillStore.List(null).Count == 0 && names(state).Contains("skill_load"), "quitar las habilidades propias no toca las del proyecto");
     }
 }

@@ -97,6 +97,11 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             var deferredNudges = 0;
             // Pasos sin terminar de la tarjeta de tareas, según la última llamada a todo_write.
             string[] openTasks = [];
+            // Una continuación hereda los pasos que quedaron a medias, también tras cerrar y abrir Nexora.
+            var trackedTasks = resume || TaskBrief.IsFollowUp(run.Objective) ? TaskBrief.LastTodo(task.Messages) is { } lastTodo ? TaskBrief.OpenSteps(lastTodo.Content) : [] : [];
+            var droppedTasks = new List<string>();
+            var changedFiles = false;
+            var briefReviewed = false;
             var openTasksNudged = false;
             var fileWriteNudges = 0;
             for (var round = 0; round < rounds; round++)
@@ -220,6 +225,21 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                         }, display: false);
                         continue;
                     }
+                    // Encargos largos y continuaciones: antes de dar por terminado, se compara lo hecho con lo que se pidió.
+                    var absent = changedFiles && !briefReviewed ? MissingFromStructure() : [];
+                    if (!briefReviewed && settings.SubagentDepth == 0 && round + 1 < rounds && (droppedTasks.Count > 0 || absent.Count > 0
+                        || changedFiles && (run.Objective.Length >= 600 || TaskBrief.IsFollowUp(run.Objective))))
+                    {
+                        briefReviewed = true;
+                        await SaveAsync(new ConversationMessage
+                        {
+                            Role = "user", Content = "Antes de terminar, compara el resultado con las peticiones del usuario, punto por punto y mirando los archivos reales (fs_glob), no de memoria: páginas, archivos, secciones, imágenes y funciones pedidas. "
+                                + (droppedTasks.Count > 0 ? $"Dejaste sin hacer: {string.Join("; ", droppedTasks)}. " : string.Empty)
+                                + (absent.Count > 0 ? $"De la estructura que dio el usuario no existen en el disco: {string.Join(", ", absent.Take(60))}. " : string.Empty)
+                                + "Si falta algo que puedas hacer, hazlo ahora y compruébalo. Si está todo, responde con un resumen breve que diga también qué no se pudo hacer y por qué. No amplíes el trabajo más allá de lo pedido."
+                        }, display: false);
+                        continue;
+                    }
                     End(run.NeedsVerification ? run.VerificationPassed == true ? "verified" : "unverified" : "answered");
                     return;
                 }
@@ -286,10 +306,21 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                         projectPlanCreated = true;
 
                     if (name == "todo_write" && !result.Failed)
-                        openTasks = result.Text.Split('\n').Select(line => line.Trim()).Where(line => line.StartsWith('▶') || line.StartsWith('☐')).Select(line => line[1..].Trim()).ToArray();
+                    {
+                        var dropped = TaskBrief.Dropped(trackedTasks, result.Text).Except(droppedTasks).ToList();
+                        if (dropped.Count > 0)
+                        {
+                            droppedTasks.AddRange(dropped);
+                            warning = $"Tu nueva lista de tareas ya no incluye estos pasos que estaban sin terminar: {string.Join("; ", dropped)}. Si siguen formando parte de lo pedido, vuelve a incluirlos ahora con todo_write; si no, continúa.";
+                        }
+                        droppedTasks.RemoveAll(step => TaskBrief.Dropped([step], result.Text).Count == 0);
+                        trackedTasks = TaskBrief.OpenSteps(result.Text);
+                        openTasks = trackedTasks.ToArray();
+                    }
 
                     if (result.Changed)
                     {
+                        changedFiles = true;
                         run.NeedsVerification = true;
                         run.VerificationPassed = null;
                         hasUnverifiedChange = true;
@@ -387,6 +418,20 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             throw;
         }
 
+        List<string> MissingFromStructure()
+        {
+            ConversationMessage[] all;
+            lock (task.Messages) all = task.Messages.ToArray();
+            return TaskBrief.Missing(all, settings.WorkspacePath);
+        }
+
+        string StructureNote()
+        {
+            var missing = MissingFromStructure();
+            return missing.Count == 0 ? string.Empty
+                : $"El usuario dio una estructura de carpetas y archivos: es obligatoria, con esos mismos nombres y ubicaciones. Comprobado ahora en el disco, todavía faltan {missing.Count}: {string.Join(", ", missing.Take(60))}. Si la tarea es completar el proyecto, inclúyelos en todo_write y créalos con contenido real, no vacíos.\n";
+        }
+
         async Task DeliverSteeringAsync()
         {
             if (takeSteering?.Invoke() is { Count: > 0 } fresh) steering.AddRange(fresh);
@@ -423,6 +468,8 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             {
                 var started = false;
                 var taskContext = $"Objetivo de esta ejecución, proporcionado por el usuario:\n{run.Objective}\n"
+                    + StructureNote()
+                    + (TaskBrief.IsFollowUp(run.Objective) ? "Es una continuación: lo que hay que terminar es el encargo que el usuario describió antes en este hilo. Léelo entero, mira qué archivos existen ya y sigue por lo que falte, no solo por el último detalle.\n" : string.Empty)
                     + "Si eliges una herramienta y el propósito del paso no es evidente, acompaña la llamada con una frase breve que conecte la acción con el objetivo. Describe solo el trabajo observable.\n"
                     + "Trabaja en ciclos pequeños: después de cada cambio en archivos o comando que pueda modificar el proyecto, inspecciona el resultado y ejecuta workspace_run_check antes de hacer otro cambio. Si falla, corrige el problema y vuelve a comprobar; no avances basándote en una comprobación fallida.\n"
                     + (requireToolCall
@@ -649,14 +696,14 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
     /// prueba/compilación/lint o una petición HTTP en terminal, un servidor iniciado o el navegador. Un "dir" no verifica nada.
     /// </summary>
     private static bool IsVerificationAttempt(string name, ToolExecution result) => result.Check is not null
-        || name is "server_start" or "http_request" or "panel_browser"
+        || name is "server_start" or "http_request" or "panel_browser" or "android_app"
         || name == "terminal_run" && VerificationCommand().IsMatch(TerminalCommandLine(result.Text))
         || name.StartsWith("mcp__playwright__", StringComparison.OrdinalIgnoreCase);
 
     private static string TerminalCommandLine(string text) =>
         text.Split('\n').FirstOrDefault(line => line.StartsWith("$ ", StringComparison.Ordinal)) ?? string.Empty;
 
-    [GeneratedRegex(@"\b(?:test|tests|build|lint|check|tsc|eslint|jest|vitest|mocha|pytest|unittest|phpunit|php\s+-l|node\s+--check|compileall|cargo|go\s+(?:build|test|vet)|dotnet\s+(?:build|test)|mvn|gradle|curl|wget|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)\b", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(?:test|tests|build|lint|check|tsc|eslint|jest|vitest|mocha|pytest|unittest|phpunit|php\s+-l|node\s+--check|compileall|cargo|go\s+(?:build|test|vet)|dotnet\s+(?:build|test)|mvn|gradlew?|assemble\w*|curl|wget|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)\b", RegexOptions.IgnoreCase)]
     private static partial Regex VerificationCommand();
 
     private static bool IsSuccessfulVerification(string name, ToolExecution result)
@@ -666,6 +713,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             return !check.Command.StartsWith("git ", StringComparison.Ordinal);
         if (name == "terminal_run") return result.Summary == "Salida 0" && VerificationCommand().IsMatch(TerminalCommandLine(result.Text));
         if (name == "http_request") return result.Summary?.StartsWith("HTTP 2", StringComparison.Ordinal) == true;
+        if (name == "android_app") return result.Summary?.StartsWith("APK abierto", StringComparison.Ordinal) == true;
         if (name == "server_start")
             return result.Summary?.StartsWith("http", StringComparison.OrdinalIgnoreCase) == true
                 && System.Text.RegularExpressions.Regex.IsMatch(result.Text, @"La página responde HTTP 2\d\d", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
@@ -683,7 +731,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
         "fs_glob" or "fs_read_many" or "code_outline" or "code_find_symbol" or "git_inspect" or "view_image" or
         "web_search" or "web_fetch" or "todo_write" or "skill_load" or
         "computer_list_windows" or "computer_observe_controls" or "computer_screenshot" or
-        "server_logs" or "server_list"
+        "server_logs" or "server_list" or "app_list" or "system_info"
         // Lecturas del navegador Playwright: no cambian la página.
         || name.StartsWith("mcp__", StringComparison.Ordinal) && Regex.IsMatch(name,
             "__browser_(?:snapshot|console_messages|network_requests|take_screenshot|tab_list)$", RegexOptions.IgnoreCase);
@@ -714,7 +762,23 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
         catch (System.Text.Json.JsonException) { return false; }
     }
 
+    /// <summary>Lo último de la conversación, precedido siempre por lo que pidió el usuario si ya no cabe en ella.</summary>
     internal static IReadOnlyList<ConversationMessage> RecentHistory(TaskConversation task, int maxChars = 96_000, int perMessage = 16_000)
+    {
+        ConversationMessage[] all;
+        lock (task.Messages) all = task.Messages.ToArray();
+        var recent = RecentMessages(task, maxChars, perMessage, out var sent);
+        var outside = TaskBrief.Size(all.Where(m => !sent.Contains(m)));
+        if (outside > 0)
+        {
+            var reserve = Math.Min(outside, maxChars * 2 / 5);
+            recent = RecentMessages(task, maxChars - reserve, perMessage, out sent);
+        }
+        var pinned = TaskBrief.Pinned(all, sent, maxChars * 2 / 5);
+        return pinned.Length == 0 ? recent : recent.Prepend(new ConversationMessage { Role = "user", Content = pinned }).ToArray();
+    }
+
+    private static ConversationMessage[] RecentMessages(TaskConversation task, int maxChars, int perMessage, out HashSet<ConversationMessage> sent)
     {
         // Los mensajes ya cubiertos por el resumen de compactación no se reenvían.
         var messages = task.Messages.Skip(Math.Min(task.SummarizedCount, task.Messages.Count)).TakeLast(40).ToArray();
@@ -756,6 +820,8 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             if (lastUser is not null && !retained.Any(group => group.Contains(lastUser)))
                 retained.Insert(0, [lastUser]);
         }
+        // WithClippedArguments crea copias: para saber qué se envía cuentan los mensajes de usuario y los resultados, que no se copian aquí.
+        sent = retained.SelectMany(group => group).ToHashSet();
         var summary = string.IsNullOrWhiteSpace(task.Summary) ? [] : new[]
         {
             new ConversationMessage { Role = "user", Content = "Resumen del trabajo previo en este hilo (contexto compactado; los mensajes originales ya no se envían):\n" + task.Summary }

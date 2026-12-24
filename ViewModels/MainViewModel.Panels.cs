@@ -47,6 +47,16 @@ public sealed partial class MainViewModel
         _servers.ServerReady += url => Post(() => BrowseRequested?.Invoke(url));
     }
 
+    /// <summary>Activa o desactiva una habilidad (SKILL.md) para el agente.</summary>
+    public void SetSkillEnabled(string name, bool enabled)
+    {
+        // Lista nueva: el agente puede estar leyendo la anterior.
+        var disabled = _state.DisabledSkills.Where(s => !s.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (!enabled) disabled.Add(name);
+        _state.DisabledSkills = disabled;
+        SaveState();
+    }
+
     public void RefreshDevServers()
     {
         var active = _servers.Active;

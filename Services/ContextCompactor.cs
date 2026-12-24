@@ -48,9 +48,14 @@ internal static class ContextCompactor
             .AppendLine("Resume el trabajo realizado en la conversación siguiente para que el agente pueda continuar sin ella.")
             .AppendLine("Incluye, en viñetas breves: objetivo del usuario; archivos leídos y modificados (con rutas); decisiones tomadas;")
             .AppendLine("comandos ejecutados y su resultado (sobre todo pruebas y compilaciones); errores pendientes; y próximos pasos.")
+            .AppendLine("Las peticiones del usuario se conservan aparte, literales: no las copies. Compáralas con lo hecho e indica qué partes están HECHAS y cuáles FALTAN (páginas, archivos, secciones, imágenes).")
             .AppendLine("No inventes nada. Máximo 300 palabras. Responde solo con el resumen, en español.")
             .AppendLine();
         if (!string.IsNullOrWhiteSpace(task.Summary)) prompt.AppendLine("Resumen anterior (intégralo):").AppendLine(task.Summary).AppendLine();
+        ConversationMessage[] all;
+        lock (task.Messages) all = task.Messages.ToArray();
+        var brief = TaskBrief.Pinned(all, new HashSet<ConversationMessage>(), budgetTokens is { } size ? Math.Max(1_500, (int)(size * 0.2 * CharsPerToken)) : 20_000);
+        if (brief.Length > 0) prompt.AppendLine(brief).AppendLine();
         prompt.AppendLine("Conversación a resumir:").Append(transcript);
 
         onStart?.Invoke();
@@ -88,14 +93,14 @@ internal static class ContextCompactor
                 lines.Add((message.IsInternal ? "Motor: " : "Usuario: ") + Clip(message.Content, 1_500));
         }
         // La propia petición de resumen debe caber en el presupuesto: se conserva el final si hay que recortar.
-        var maxChars = budgetTokens is { } budget ? Math.Max(3_000, (int)(budget * 0.6 * CharsPerToken)) : 40_000;
+        var maxChars = budgetTokens is { } budget ? Math.Max(3_000, (int)(budget * 0.45 * CharsPerToken)) : 40_000;
         var text = string.Join('\n', lines);
         return text.Length <= maxChars ? text : "… (inicio omitido) …\n" + text[^maxChars..];
     }
 
     private static string Clip(string text, int length)
     {
-        text = text.Replace("\r", string.Empty);
+        text = text.ReplaceLineEndings("\n");
         return text.Length <= length ? text : text[..length] + "…";
     }
 }
