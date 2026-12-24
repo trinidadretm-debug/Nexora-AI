@@ -36,7 +36,7 @@ public sealed partial class MainViewModel
             // Sin la clave del motor elegido se usa directamente la voz de Windows.
             var engine = _state.VoiceEngine switch
             {
-                "auto" when azureKey.Length > 0 || googleKey.Length > 0 => "auto",
+                "auto" when azureKey.Length > 0 || geminiKey.Length > 0 || googleKey.Length > 0 => "auto",
                 "azure" when azureKey.Length > 0 => "azure",
                 "gemini" when geminiKey.Length > 0 => "gemini",
                 "google" when googleKey.Length > 0 => "google",

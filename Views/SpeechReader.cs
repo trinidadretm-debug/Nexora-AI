@@ -166,12 +166,12 @@ internal static partial class SpeechReader
         return AudioForAsync(text, Settings?.Invoke() ?? new VoiceSettings("windows", string.Empty, "Kore", string.Empty, GoogleCloudSpeech.DefaultVoice));
     }
 
-    /// <summary>Voz elegida o, si falla, la de Windows. Automático: Azure → Google Cloud → Windows; Gemini solo si se elige, por su cuota pequeña.</summary>
+    /// <summary>Voz elegida o, si falla, la de Windows. Automático: Azure → Gemini → Google Cloud → Windows, saltando las que no tienen clave.</summary>
     private static async Task<byte[]> AudioForAsync(string text, VoiceSettings settings)
     {
         string[] engines = settings.Engine switch
         {
-            "auto" => [.. settings.AzureKey.Length > 0 ? new[] { "azure" } : [], .. settings.GoogleKey.Length > 0 ? new[] { "google" } : []],
+            "auto" => [.. settings.AzureKey.Length > 0 ? new[] { "azure" } : [], .. settings.GeminiKey.Length > 0 ? new[] { "gemini" } : [], .. settings.GoogleKey.Length > 0 ? new[] { "google" } : []],
             "azure" or "google" or "gemini" => [settings.Engine],
             _ => []
         };

@@ -377,7 +377,7 @@ public sealed partial class MainPage : Page, IUiServices
         var engineIds = new[] { "auto", "windows", "azure", "google", "gemini" };
         var engines = new[]
         {
-            "Automático · Azure o Google Cloud si hay clave; si no, Windows (recomendado)",
+            "Automático · 1.º Azure, 2.º Gemini, último Windows (recomendado)",
             "Solo Windows · Raúl, Sabina… (sin Internet, no se corta)",
             "Solo Microsoft Azure · Jorge, Dalia y otras voces latinas naturales",
             "Solo Google Cloud Text-to-Speech · voces Chirp 3 HD / Neural2",
@@ -387,13 +387,13 @@ public sealed partial class MainPage : Page, IUiServices
         var geminiVoices = Services.GeminiSpeech.Voices.Select(v => $"{v.Name} · {v.Description}").ToArray();
         var geminiVoicePicker = new ComboBox
         {
-            Header = "Voz de Gemini", ItemsSource = geminiVoices, MinWidth = 260,
+            Header = "Voz de Gemini", ItemsSource = geminiVoices, MinWidth = 440,
             SelectedIndex = Math.Max(0, Array.FindIndex(Services.GeminiSpeech.Voices, v => v.Name == s.GeminiVoice))
         };
         var windowsVoices = Views.SpeechReader.WindowsVoices();
         var windowsVoicePicker = new ComboBox
         {
-            Header = "Voz de Windows (también es la de respaldo)", ItemsSource = windowsVoices.Select(v => v.Description).ToList(), MinWidth = 300,
+            Header = "Voz de Windows (también es la de respaldo)", ItemsSource = windowsVoices.Select(v => v.Description).ToList(), MinWidth = 440,
             SelectedIndex = windowsVoices.Count == 0 ? -1 : Math.Max(0, windowsVoices.ToList().FindIndex(v => v.Name == s.WindowsVoice))
         };
         string ChosenWindowsVoice() => windowsVoicePicker.SelectedIndex >= 0 ? windowsVoices[windowsVoicePicker.SelectedIndex].Name : string.Empty;
@@ -402,7 +402,7 @@ public sealed partial class MainPage : Page, IUiServices
         var azureRegionBox = new TextBox { Header = "Región", Text = s.AzureRegion, PlaceholderText = "eastus", MinWidth = 130 };
         var azureVoicePicker = new ComboBox
         {
-            Header = "Voz de Azure", ItemsSource = Services.AzureSpeech.Voices.Select(v => v.Description).ToList(), MinWidth = 420,
+            Header = "Voz de Azure", ItemsSource = Services.AzureSpeech.Voices.Select(v => v.Description).ToList(), MinWidth = 440,
             SelectedIndex = Math.Max(0, Array.FindIndex(Services.AzureSpeech.Voices, v => v.Name == s.AzureVoice))
         };
         string ChosenAzureVoice() => Services.AzureSpeech.Voices[Math.Max(0, azureVoicePicker.SelectedIndex)].Name;
@@ -411,11 +411,10 @@ public sealed partial class MainPage : Page, IUiServices
         azureRow.Children.Add(azureRegionBox);
         var azurePanel = new StackPanel { Spacing = 8 };
         azurePanel.Children.Add(azureRow);
-        azurePanel.Children.Add(azureVoicePicker);
         // Google Cloud TTS: clave propia y lista de voces cargada del servicio.
         var googleKeyBox = new PasswordBox { Header = "Clave de API de Google Cloud (Cloud Text-to-Speech API activada)", Password = Services.GoogleCloudSpeech.ReadKey(), MinWidth = 420 };
         var loadVoices = new Button { Content = "↻ Cargar voces", Style = (Style)Application.Current.Resources["FlatButton"], VerticalAlignment = VerticalAlignment.Bottom };
-        var googleVoicePicker = new ComboBox { Header = "Voz de Google Cloud", MinWidth = 420 };
+        var googleVoicePicker = new ComboBox { Header = "Voz de Google Cloud", MinWidth = 440 };
         var googleVoiceNames = new List<string>();
         // Lista inicial (voces conocidas en español); «Cargar voces» la sustituye por la de tu cuenta.
         void FillGoogleVoices(IEnumerable<Services.GoogleCloudSpeech.Voice> list)
@@ -433,9 +432,8 @@ public sealed partial class MainPage : Page, IUiServices
         keyRow.Children.Add(googleKeyBox);
         keyRow.Children.Add(loadVoices);
         googlePanel.Children.Add(keyRow);
-        googlePanel.Children.Add(googleVoicePicker);
 
-        var tryVoice = new Button { Content = "▶ Probar voz", Style = (Style)Application.Current.Resources["FlatButton"], VerticalAlignment = VerticalAlignment.Bottom };
+        var geminiRow = new StackPanel();
         var voiceStatus = new TextBlock { FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Foreground = NexoraAI.Themes.ThemePalette.Brush("SolTextMuted") };
         string ChosenEngine() => engineIds[Math.Max(0, enginePicker.SelectedIndex)];
         string ChosenGeminiVoice() => Services.GeminiSpeech.Voices[Math.Max(0, geminiVoicePicker.SelectedIndex)].Name;
@@ -443,12 +441,12 @@ public sealed partial class MainPage : Page, IUiServices
             ? googleVoiceNames[googleVoicePicker.SelectedIndex] : ViewModel.GoogleVoice;
         void Refresh()
         {
-            geminiVoicePicker.Visibility = ChosenEngine() is "gemini" ? Visibility.Visible : Visibility.Collapsed;
+            geminiRow.Visibility = ChosenEngine() is "auto" or "gemini" ? Visibility.Visible : Visibility.Collapsed;
             azurePanel.Visibility = ChosenEngine() is "auto" or "azure" ? Visibility.Visible : Visibility.Collapsed;
             googlePanel.Visibility = ChosenEngine() is "auto" or "google" ? Visibility.Visible : Visibility.Collapsed;
             voiceStatus.Text = ChosenEngine() switch
             {
-                "auto" => $"Usa Azure {(azureKeyBox.Password.Trim().Length > 0 ? "(clave ✓)" : "(sin clave)")} o Google Cloud {(googleKeyBox.Password.Trim().Length > 0 ? "(clave ✓)" : "(sin clave)")}. Sin claves, o si fallan, lee con la voz de Windows, que no necesita Internet.",
+                "auto" => $"Orden: Azure {(azureKeyBox.Password.Trim().Length > 0 ? "(clave ✓)" : "(falta su clave)")} → Gemini {(ViewModel.GeminiKey.Length > 0 ? "(clave ✓)" : "(falta su clave)")}{(googleKeyBox.Password.Trim().Length > 0 ? " → Google Cloud (clave ✓)" : string.Empty)} → Windows. Si una falla, sigue la siguiente y la que falló descansa un rato.",
                 "azure" => "Jorge y Dalia son voces neuronales de Microsoft. Necesitan la clave y la región de un recurso «Speech» de portal.azure.com, que tiene un plan gratuito mensual. El texto leído se envía a Microsoft.",
                 "gemini" => ViewModel.GeminiKey.Length == 0
                     ? "⚠ No hay clave de Gemini guardada: se usará la voz de Windows hasta que la añadas en Proveedor y API."
@@ -473,30 +471,50 @@ public sealed partial class MainPage : Page, IUiServices
             finally { loadVoices.IsEnabled = true; }
         }
         enginePicker.SelectionChanged += (_, _) => Refresh();
+        azureKeyBox.PasswordChanged += (_, _) => Refresh();
+        googleKeyBox.PasswordChanged += (_, _) => Refresh();
         loadVoices.Click += async (_, _) => await LoadGoogleVoicesAsync();
-        tryVoice.Click += async (_, _) =>
+        // Cada voz se prueba por separado, sin pasar a otra: si falla, se ve el motivo.
+        var tryButtons = new List<Button>();
+        StackPanel WithTry(FrameworkElement picker, string engine, string name)
         {
-            tryVoice.IsEnabled = false;
-            voiceStatus.Text = "Generando la muestra…";
-            try
+            var button = new Button { Content = "▶ Probar voz", Style = (Style)Application.Current.Resources["FlatButton"], VerticalAlignment = VerticalAlignment.Bottom };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, $"Probar la voz de {name}");
+            tryButtons.Add(button);
+            var result = new TextBlock { FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed, Foreground = NexoraAI.Themes.ThemePalette.Brush("SolTextMuted") };
+            button.Click += async (_, _) =>
             {
-                await Views.SpeechReader.PreviewAsync(new Views.SpeechReader.VoiceSettings(ChosenEngine(), ViewModel.GeminiKey, ChosenGeminiVoice(),
-                    googleKeyBox.Password.Trim(), ChosenGoogleVoice(), azureKeyBox.Password.Trim(), azureRegionBox.Text, ChosenAzureVoice(), ChosenWindowsVoice()));
-                Refresh();
-            }
-            catch (Exception error) { voiceStatus.Text = "No se pudo probar la voz: " + error.Message; }
-            finally { tryVoice.IsEnabled = true; }
-        };
+                foreach (var other in tryButtons) other.IsEnabled = false;
+                result.Visibility = Visibility.Visible;
+                result.Text = $"Generando la muestra de {name}…";
+                try
+                {
+                    await Views.SpeechReader.PreviewAsync(new Views.SpeechReader.VoiceSettings(engine, ViewModel.GeminiKey, ChosenGeminiVoice(),
+                        googleKeyBox.Password.Trim(), ChosenGoogleVoice(), azureKeyBox.Password.Trim(), azureRegionBox.Text, ChosenAzureVoice(), ChosenWindowsVoice()));
+                    result.Text = $"✓ Sonando la voz de {name}.";
+                }
+                catch (Exception error) { result.Text = $"No se pudo probar la voz de {name}: {error.Message}"; }
+                finally { foreach (var other in tryButtons) other.IsEnabled = true; }
+            };
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+            row.Children.Add(picker);
+            row.Children.Add(button);
+            var block = new StackPanel { Spacing = 4 };
+            block.Children.Add(row);
+            block.Children.Add(result);
+            return block;
+        }
+        azurePanel.Children.Add(WithTry(azureVoicePicker, "azure", "Azure"));
+        geminiRow.Children.Add(WithTry(geminiVoicePicker, "gemini", "Gemini"));
+        googlePanel.Children.Add(WithTry(googleVoicePicker, "google", "Google Cloud"));
         Refresh();
-        var voiceRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-        voiceRow.Children.Add(windowsVoicePicker);
-        voiceRow.Children.Add(geminiVoicePicker);
-        voiceRow.Children.Add(tryVoice);
+        // En el mismo orden en que se usan; la de Windows siempre a la vista porque es el respaldo de todas.
         appearancePanel.Children.Add(enginePicker);
-        appearancePanel.Children.Add(voiceRow);
-        appearancePanel.Children.Add(azurePanel);
-        appearancePanel.Children.Add(googlePanel);
         appearancePanel.Children.Add(voiceStatus);
+        appearancePanel.Children.Add(azurePanel);
+        appearancePanel.Children.Add(geminiRow);
+        appearancePanel.Children.Add(googlePanel);
+        appearancePanel.Children.Add(WithTry(windowsVoicePicker, "windows", "Windows"));
         // ---------- Llevar la configuración a otro PC ----------
         appearancePanel.Children.Add(Header("LLEVAR A OTRO PC"));
         appearancePanel.Children.Add(new TextBlock
