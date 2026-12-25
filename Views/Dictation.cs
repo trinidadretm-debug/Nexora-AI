@@ -9,6 +9,7 @@ namespace NexoraAI.Views;
 internal sealed class Dictation : IDisposable
 {
     private SpeechRecognizer? _recognizer;
+    private bool _stopping, _heard;
 
     public bool IsListening { get; private set; }
 
@@ -37,7 +38,7 @@ internal sealed class Dictation : IDisposable
             // Pausas largas permitidas: se para solo tras 45 s de silencio o al pulsar el micrófono.
             _recognizer.ContinuousRecognitionSession.AutoStopSilenceTimeout = TimeSpan.FromSeconds(45);
             _recognizer.Timeouts.EndSilenceTimeout = TimeSpan.FromSeconds(1.2);
-            _recognizer.HypothesisGenerated += (_, args) => Partial?.Invoke(args.Hypothesis.Text);
+            _recognizer.HypothesisGenerated += (_, args) => { _heard = true; Partial?.Invoke(args.Hypothesis.Text); };
             _recognizer.ContinuousRecognitionSession.ResultGenerated += (_, args) =>
             {
                 if (args.Result.Status == SpeechRecognitionResultStatus.Success && !string.IsNullOrWhiteSpace(args.Result.Text))
@@ -46,11 +47,15 @@ internal sealed class Dictation : IDisposable
             _recognizer.ContinuousRecognitionSession.Completed += (_, args) =>
             {
                 IsListening = false;
-                Stopped?.Invoke(args.Status is SpeechRecognitionResultStatus.Success or SpeechRecognitionResultStatus.UserCanceled
-                    or SpeechRecognitionResultStatus.TimeoutExceeded ? null : Explain(args.Status));
+                // Antes se cerraba en silencio aunque no se hubiera oído nada: parecía que el botón no hacía nada.
+                Stopped?.Invoke(_stopping || args.Status == SpeechRecognitionResultStatus.Success || _heard && args.Status == SpeechRecognitionResultStatus.TimeoutExceeded
+                    ? null : Explain(args.Status));
             };
-            await _recognizer.ContinuousRecognitionSession.StartAsync();
+            // Antes de empezar: si Windows corta la escucha al instante, «Completed» llega primero y no debe quedar como activa.
+            _stopping = _heard = false;
             IsListening = true;
+            try { await _recognizer.ContinuousRecognitionSession.StartAsync(); }
+            catch { IsListening = false; throw; }
             return null;
         }
         catch (Exception error) when ((uint)error.HResult == 0x80045509)
@@ -70,6 +75,7 @@ internal sealed class Dictation : IDisposable
     public async Task StopAsync()
     {
         if (!IsListening || _recognizer is null) return;
+        _stopping = true;
         try { await _recognizer.ContinuousRecognitionSession.StopAsync(); }
         catch { }
         IsListening = false;
@@ -79,6 +85,8 @@ internal sealed class Dictation : IDisposable
     {
         SpeechRecognitionResultStatus.AudioQualityFailure => "El audio del micrófono no se entiende bien (ruido o volumen bajo).",
         SpeechRecognitionResultStatus.MicrophoneUnavailable => "No hay micrófono disponible o lo está usando otra aplicación.",
+        SpeechRecognitionResultStatus.TimeoutExceeded => "No he oído nada. Revisa en Windows que el micrófono elegido sea el correcto (Configuración → Sistema → Sonido → Entrada).",
+        SpeechRecognitionResultStatus.UserCanceled => "Windows canceló la escucha. Puede que otra aplicación esté usando el micrófono o el dictado.",
         SpeechRecognitionResultStatus.NetworkFailure => "El dictado necesita conexión a Internet (reconocimiento en línea de Windows).",
         _ => $"El dictado se detuvo ({status})."
     };

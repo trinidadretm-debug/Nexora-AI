@@ -190,6 +190,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         RefreshToolInventory();
         _ = TelemetryLoopAsync(_lifetime.Token);
         _ = RefreshAgesLoopAsync(_lifetime.Token);
+        RestoreQueue();
+        _ = ResumeInterruptedAsync();
     }
 
     private void MigrateLegacyTasks()
@@ -235,6 +237,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var cts = _modelLoad = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var provider = ModelProviders.All.First(p => p.Id == SelectedProvider.Id);
         IsLoadingModels = true;
+        _modelsReady = false;
         ModelStatus = "Consultando modelos…";
         var remembered = _state.ModelByProvider.TryGetValue(provider.Id, out var saved) ? saved : null;
         try
@@ -247,6 +250,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             foreach (var model in models) Models.Add(model);
             ModelStatus = models.Count == 0 ? "El proveedor no devolvió modelos." : $"{models.Count} modelos";
             SelectedModel = models.Contains(remembered ?? string.Empty) ? remembered : models.FirstOrDefault();
+            _modelsReady = models.Count > 0;
         }
         catch (Exception error) when (!_lifetime.IsCancellationRequested)
         {
@@ -443,6 +447,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _closing = true;   // el trabajo cortado se queda apuntado para retomarlo al abrir
         _lifetime.Cancel();
         _cts?.Cancel();
         _servers.StopAll();

@@ -249,6 +249,9 @@ public static class ConfigTransfer
         }
         if (state is not null)
         {
+            // Un trabajo a medias o en cola del otro PC no debe arrancar solo aquí.
+            state.Remove("Running");
+            state.Remove("WaitingPrompts");
             if (Text(state["PermissionMode"]) == "full")
             {
                 state["PermissionMode"] = "autonomous";

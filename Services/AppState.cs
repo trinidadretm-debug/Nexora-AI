@@ -35,6 +35,10 @@ public sealed class AppState
     public string Theme { get; set; } = "Solarized Dark";
     public string? SelectedTaskId { get; set; }
     public string? SelectedProjectId { get; set; }
+    /// <summary>Trabajo en curso; si sigue aquí al abrir, Nexora se cerró a medias y lo retoma sola.</summary>
+    public InterruptedRun? Running { get; set; }
+    /// <summary>Mensajes en cola que aún no se han enviado.</summary>
+    public List<WaitingPrompt> WaitingPrompts { get; set; } = [];
     public List<TaskConversation> Tasks { get; set; } = [];
 
     // Capacidades del agente (diálogo "MCP + Guardrails").
@@ -69,6 +73,27 @@ public sealed class AppState
 
     [JsonIgnore]
     public string ApiKey { get; set; } = string.Empty;
+}
+
+public sealed class InterruptedRun
+{
+    public const int MaxAttempts = 3;
+    public string ThreadId { get; set; } = string.Empty;
+    public string ProviderId { get; set; } = string.Empty;
+    public string Model { get; set; } = string.Empty;
+    /// <summary>Mensajes de la conversación al empezar: si apenas crecen, cada intento se corta en el mismo punto.</summary>
+    public int Messages { get; set; }
+    public int Attempts { get; set; }
+
+    /// <summary>Número del intento siguiente; vuelve a 1 si el anterior avanzó.</summary>
+    public int NextAttempt(int messages) => messages > Messages + 4 ? 1 : Attempts + 1;
+}
+
+public sealed class WaitingPrompt
+{
+    public string Text { get; set; } = string.Empty;
+    public List<string> Files { get; set; } = [];
+    public List<string> Images { get; set; } = [];
 }
 
 public sealed class TaskConversation

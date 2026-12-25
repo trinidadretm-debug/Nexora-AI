@@ -77,9 +77,9 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 await SaveAsync(new ConversationMessage
                 {
                     Role = "user",
-                    Content = pending is null
+                    Content = "Nexora se cerró a mitad del trabajo y lo retomas ahora: los servidores y procesos que hubieras iniciado ya no están en marcha. " + (pending is null
                         ? "Retoma el objetivo de esta ejecución desde el historial. Comprueba el estado actual antes de modificarlo."
-                        : $"La ejecución anterior se interrumpió durante {pending}. Su efecto es incierto. Inspecciona el estado actual antes de decidir qué hacer; evita repetir la acción a ciegas."
+                        : $"La ejecución anterior se interrumpió durante {pending}. Su efecto es incierto. Inspecciona el estado actual antes de decidir qué hacer; evita repetir la acción a ciegas.")
                 }, display: false);
             }
 
@@ -536,8 +536,10 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
         {
             End(cancellationToken.IsCancellationRequested ? "stopped" : "paused");
         }
-        catch
+        catch (Exception error)
         {
+            // El motivo solo se veía en pantalla; en el registro permite saber después qué pasó.
+            journal.Record(run, "error", "La ejecución falló", error.Message);
             End("failed");
             throw;
         }
@@ -601,6 +603,8 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             var provider = ModelProviders.Current(settings);
             var budgetRetries = 0;
             int? adaptiveLocalBudget = null;
+            // Con el trabajo empezado se espera a que el servidor vuelva (unos dos minutos); en la primera petición, que quizá esté apagado, poco.
+            var cutRetries = run.Rounds <= 1 ? 3 : 6;
             for (var attempt = 0; ; attempt++)
             {
                 var started = false;
@@ -723,6 +727,14 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 {
                     journal.Record(run, "retry", "El modelo rechazó las imágenes de las herramientas; se continúa sin ellas.", error.Message);
                     update(new RunUpdate("retry", $"{settings.Model} no aceptó la imagen; continúo sin ella…"));
+                }
+                // La conexión se cortó sin respuesta (servidor reiniciado, conexión reutilizada ya cerrada): antes se abandonaba el trabajo.
+                catch (Exception error) when (!started && attempt < cutRetries && error is HttpRequestException { StatusCode: null } or IOException)
+                {
+                    var delay = TimeSpan.FromSeconds(new[] { 1, 5, 10, 20, 30, 60 }[Math.Min(attempt, 5)]);
+                    journal.Record(run, "retry", $"Se cortó la conexión con {provider.Name} (intento {attempt + 1}/{cutRetries})", error.Message);
+                    update(new RunUpdate("retry", $"Se cortó la conexión con {provider.Name}. Reintento {attempt + 1}/{cutRetries} en {delay.TotalSeconds:0} s…"));
+                    await Task.Delay(delay, token);
                 }
                 // Local servers may be reloading the model or freeing VRAM: allow more attempts and longer waits.
                 // Nube: los picos de demanda (503 "high demand", 529 "overloaded", 429) suelen durar segundos o pocos minutos,

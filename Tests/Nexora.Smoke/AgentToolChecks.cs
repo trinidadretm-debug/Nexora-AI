@@ -215,6 +215,9 @@ internal static class AgentToolChecks
         browser.LocalSite = null;
         browser.Page = panel;
         require(once.Text.Contains("de 2 páginas") && noSite.Failed && noSite.Text.Contains("server_start") && !running.Failed && running.Text.Contains("sin fallos"), "check revisa la web que ya está en marcha sin abrirla antes y no cuenta dos veces la portada");
+        Put("web-css/index.html", "<footer class='pie-nota'></footer>"); Put("web-css/css/pie.css", ".pie-nota{color:#fff}.otra{}"); Put("web-css/css/base.css", ".pie-notable{}");
+        var explained = PageAudit.Explain("Pie con clases que no existen en el CSS: pie-nota, inventada. Usa la misma estructura.", Path.Combine(project, "web-css"));
+        require(explained.Contains("css/pie.css sí define pie-nota, pero la página no carga ese archivo") && !explained.Contains("base.css") && PageAudit.Explain("Zona vacía: footer no muestra nada.", project) == "Zona vacía: footer no muestra nada.", "la revisión visual dice qué CSS falta por enlazar");
         panel.Audit = null;
         await Call("panel_browser", new { action = "open", url = "https://example.com/" });
         panel.Password = true;
@@ -473,6 +476,24 @@ internal static class AgentToolChecks
             && TaskBrief.Covers("Cargar animations.js en contacto", ["contacto.html"], ["contacto.html"]), "cada paso se contrasta con los archivos que le tocan");
         require(TaskBrief.WaitingChange("☑ a\n☐ Corregir contraste\n▶ Rellenar footer vacío") == "Rellenar footer vacío" && TaskBrief.WaitingChange("▶ Repetir check\n☐ Corregir contraste") == "Corregir contraste" && TaskBrief.WaitingChange("▶ Revisar la web") is null, "el aviso señala el paso en curso");
         require(new[] { "Reauda", "reanudar", "Reanuda", "retoma", "continua" }.All(text => TaskBrief.RequestStep(text) is null) && TaskBrief.RequestStep("Cambia el logo") is not null, "«reanudar» sigue con la lista sin añadirse como paso");
+        // ---------- Motor: un corte de conexión se reintenta y no abandona el trabajo
+        var dropped = new TaskConversation { WorkspacePath = project, Messages = [new() { Content = "Explica la web" }] };
+        var droppedRun = new AgentRun(dropped.Id, "Explica la web", RunProfile.From(state));
+        var flaky = new FlakyModel(1, new HttpRequestException("Error while copying content to a stream.", new IOException("cortada")), Turn(new { content = "Listo." }));
+        await new AgentEngine(new ChatCompletionClient(new HttpClient(flaky)), jumpTools, journal).ExecuteAsync(droppedRun, dropped, state, false,
+            (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
+        require(droppedRun.Status == "answered" && flaky.Calls == 2 && dropped.Messages[^1].Content == "Listo.", "si se corta la conexión con el modelo se reintenta");
+        // ---------- Reanudar solo tras cerrarse a mitad del trabajo
+        var cut = new InterruptedRun { ThreadId = "h", Model = "auto", Messages = 10, Attempts = 2 };
+        require(cut.NextAttempt(40) == 1 && cut.NextAttempt(12) == 3 && new InterruptedRun { Messages = 10, Attempts = 3 }.NextAttempt(12) > InterruptedRun.MaxAttempts,
+            "si el trabajo avanza se retoma siempre; si se cierra en el mismo punto, se deja de intentar");
+        var savedState = System.Text.Json.JsonSerializer.Deserialize<AppState>(System.Text.Json.JsonSerializer.Serialize(new AppState { Running = cut, WaitingPrompts = [new() { Text = "después", Files = ["a.txt"] }] }))!;
+        require(savedState.Running is { ThreadId: "h", Attempts: 2 } && savedState.WaitingPrompts.Single() is { Text: "después" } waiting && waiting.Files.Single() == "a.txt", "el trabajo en curso y la cola se guardan");
+        var cutThread = new TaskConversation { WorkspacePath = project, Messages = [new() { Content = "Explica la web" }, new() { Content = "Reanudar" }] };
+        var cutRun = new AgentRun(cutThread.Id, "Reanudar", RunProfile.From(state)) { PendingTool = "workspace_edit_file" };
+        await new AgentEngine(new ChatCompletionClient(new HttpClient(new FlakyModel(0, new IOException(), Turn(new { content = "Hecho." })))), jumpTools, journal).ExecuteAsync(cutRun, cutThread, state, true,
+            (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
+        require(cutThread.Messages[2] is { IsInternal: true } told && told.Content.Contains("servidores") && told.Content.Contains("workspace_edit_file"), "al retomar, el modelo sabe qué quedó a medias y que sus servidores se cerraron");
         // ---------- Motor: leer sin parar no es avanzar
         var (idleThread, _) = await Work("Arregla la web", [Tool("todo_write", new { items = Fixes("in_progress", "pending", "pending") }), .. Enumerable.Range(0, 12).Select(i => Tool("workspace_search", new { query = "botón " + i }))]);
         var (asker, _) = await Work("Explica la web", [.. Enumerable.Range(0, 14).Select(i => Tool("workspace_search", new { query = "botón " + i }))]);
@@ -626,6 +647,14 @@ internal static class AgentToolChecks
 
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool GetCursorPos(out System.Drawing.Point point);
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out System.Drawing.Rectangle rect);
+
+    /// <summary>Modelo cuya conexión se corta las primeras veces.</summary>
+    private sealed class FlakyModel(int cuts, Exception cut, string reply) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) => ++Calls <= cuts ? Task.FromException<HttpResponseMessage>(cut)
+            : Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(reply, System.Text.Encoding.UTF8, "application/json") });
+    }
 
     private sealed class FakePage : IPageBrowser
     {

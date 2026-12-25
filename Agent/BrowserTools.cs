@@ -71,12 +71,12 @@ public sealed class BrowserTools : IToolExecutor
                 if (!await VisitAsync(url, confirm)) return "El usuario rechazó abrir la página.";
                 var problem = await page.OpenAsync(url, cancellationToken);
                 if (problem is not null) return Fail(problem);
-                if (action == "check") return await PageAudit.SiteAsync(page, url, cancellationToken);
+                if (action == "check") return await PageAudit.SiteAsync(page, url, cancellationToken, state.WorkspacePath);
                 var read = await ReadAsync(page, cancellationToken);
                 if (read.Failed || !url.IsLoopback || await PageAudit.RunAsync(page, url, cancellationToken) is not { } audit) return read;
                 return read with
                 {
-                    Text = PageAudit.Describe(audit) + (audit.Problems.Count > 0 ? "\nCorrígelos antes de dar la página por terminada." : string.Empty) + "\n\n" + read.Text,
+                    Text = PageAudit.Describe(audit, state.WorkspacePath) + (audit.Problems.Count > 0 ? "\nCorrígelos antes de dar la página por terminada." : string.Empty) + "\n\n" + read.Text,
                     Summary = read.Summary + (audit.Problems.Count > 0 ? $" · {audit.Problems.Count} fallos visibles" : string.Empty)
                 };
             }
@@ -88,7 +88,7 @@ public sealed class BrowserTools : IToolExecutor
             {
                 case "check":
                     if (!current.IsLoopback) return Fail("check solo revisa tu web local; levántala con server_start.");
-                    return await PageAudit.SiteAsync(page, current, cancellationToken);
+                    return await PageAudit.SiteAsync(page, current, cancellationToken, state.WorkspacePath);
                 case "read": return await ReadAsync(page, cancellationToken);
                 case "screenshot":
                     var path = CaptureStore.Save(await page.CaptureAsync(cancellationToken), ".png");

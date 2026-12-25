@@ -121,7 +121,7 @@ public sealed partial class MainViewModel
         return taken.Select(entry => entry.Message).ToList();
     }
 
-    private async Task<bool> RunPromptAsync(string prompt, IReadOnlyList<string> files, IReadOnlyList<string> images, bool fromComposer = true)
+    private async Task<bool> RunPromptAsync(string prompt, IReadOnlyList<string> files, IReadOnlyList<string> images, bool fromComposer = true, int resumeAttempt = 0)
     {
         if (IsRunning) return false;
         if (string.IsNullOrWhiteSpace(SelectedModel))
@@ -176,6 +176,14 @@ public sealed partial class MainViewModel
 
         var settings = Snapshot(workspace);
         var run = new AgentRun(thread.Id, prompt, RunProfile.From(settings));
+        if (resumeAttempt > 0)
+        {
+            block.Steps.Add(new InfoStep("Nexora se cerró a mitad del trabajo; lo retoma donde quedó.", true));
+            // Lo que estaba a medias al cortarse: el motor avisa al modelo de que su efecto es incierto.
+            try { if (_journal.Latest(thread.Id) is { } cut) { run.PendingTool = cut.PendingTool; run.NeedsVerification = cut.NeedsVerification; } }
+            catch { }
+        }
+        MarkRunning(thread, resumeAttempt);
         var cts = _cts = new CancellationTokenSource();
         IsRunning = true;
         Phase = AgentPhase.Reasoning;
@@ -198,7 +206,7 @@ public sealed partial class MainViewModel
 
         try
         {
-            await Task.Run(() => _engine.ExecuteAsync(run, thread, settings, false, ConfirmAsync,
+            await Task.Run(() => _engine.ExecuteAsync(run, thread, settings, resumeAttempt > 0, ConfirmAsync,
                 () => { PersistThread(projectId, thread); return Task.CompletedTask; },
                 update => Enqueue(update), cts.Token, TakeSteering));
             DrainPump();
@@ -209,7 +217,7 @@ public sealed partial class MainViewModel
         {
             _stoppedByUser = true;
             DrainPump();
-            block.Steps.Add(new InfoStep("Ejecución detenida por el usuario.", false));
+            if (!_closing) block.Steps.Add(new InfoStep("Ejecución detenida por el usuario.", false));
             Phase = AgentPhase.Idle;
         }
         catch (Exception error)
@@ -241,16 +249,19 @@ public sealed partial class MainViewModel
             _elapsedTimer.Stop();
             UpdateElapsed();
             IsRunning = false;
+            ClearRunning();
             ActivityText = string.Empty;
             SetThreadRunning(thread.Id, false);
             PersistThread(projectId, thread);
+            // El motor termina sin excepción al cancelarlo: hay que mirar la cancelación, o Detener lanzaría el siguiente mensaje en cola.
+            var cancelled = cts.IsCancellationRequested;
             cts.Dispose();
             if (_cts == cts) _cts = null;
             _ = RefreshGitAsync();
             if (Phase == AgentPhase.Error) _ = ResetErrorPhaseAsync();
             // Los «Enviar ahora» que el motor no llegó a recoger vuelven a la cola.
             while (_steer.TryDequeue(out var leftover)) leftover.Item.IsDelivering = false;
-            var stopped = _stoppedByUser || Phase == AgentPhase.Error;
+            var stopped = _stoppedByUser || cancelled || _closing || Phase == AgentPhase.Error;
             _stoppedByUser = false;
             // Siguiente prompt en cola: se envía solo si la ejecución terminó sin que el usuario la detuviera.
             if (!stopped && Queue.FirstOrDefault() is { } next) _dispatcher.TryEnqueue(() => _ = DeliverNowAsync(next));

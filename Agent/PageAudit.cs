@@ -35,12 +35,38 @@ internal static class PageAudit
         return null;
     }
 
-    public static string Describe(Result result) => (result.Problems.Count == 0
+    public static string Describe(Result result, string? workspace = null) => (result.Problems.Count == 0
         ? "Revisión visual (escritorio y móvil): sin fallos detectados."
-        : $"Revisión visual (escritorio y móvil): {result.Problems.Count} posibles fallos que ve el usuario:\n- " + string.Join("\n- ", result.Problems)) + (result.Painted ? string.Empty : "\n" + NotPainted);
+        : $"Revisión visual (escritorio y móvil): {result.Problems.Count} posibles fallos que ve el usuario:\n- " + string.Join("\n- ", result.Problems.Select(problem => Explain(problem, workspace)))) + (result.Painted ? string.Empty : "\n" + NotPainted);
+
+    private const string MissingClasses = " con clases que no existen en el CSS: ";
+
+    /// <summary>Si las clases que faltan están en un CSS del proyecto que la página no carga, lo dice: basta con enlazarlo.</summary>
+    internal static string Explain(string problem, string? workspace)
+    {
+        var at = problem.IndexOf(MissingClasses, StringComparison.Ordinal);
+        if (at < 0 || string.IsNullOrWhiteSpace(workspace) || !Directory.Exists(workspace)) return problem;
+        var rest = problem[(at + MissingClasses.Length)..];
+        var end = rest.IndexOf(". ", StringComparison.Ordinal);
+        var names = (end < 0 ? rest : rest[..end]).Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        try
+        {
+            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MaxRecursionDepth = 6 };
+            var hits = Directory.EnumerateFiles(workspace, "*.css", options)
+                .Select(path => (Path: Path.GetRelativePath(workspace, path).Replace('\\', '/'), Info: new FileInfo(path)))
+                .Where(file => !file.Path.Contains("node_modules/", StringComparison.OrdinalIgnoreCase) && file.Info.Length < 1_000_000).Take(200)
+                .Select(file => (file.Path, Found: Read(file.Info.FullName) is var css ? names.Where(name => System.Text.RegularExpressions.Regex.IsMatch(css, @"\." + System.Text.RegularExpressions.Regex.Escape(name) + @"(?![\w-])")).ToList() : []))
+                .Where(file => file.Found.Count > 0).OrderByDescending(file => file.Found.Count).Take(2).ToList();
+            return hits.Count == 0 ? problem
+                : problem + " Causa probable: " + string.Join("; ", hits.Select(file => $"{file.Path} sí define {string.Join(", ", file.Found)}, pero la página no carga ese archivo: enlázalo")) + ".";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return problem; }
+
+        static string Read(string path) { try { return File.ReadAllText(path); } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return string.Empty; } }
+    }
 
     /// <summary>Revisa la página y todas las del mismo sitio que enlaza.</summary>
-    public static async Task<Services.ToolExecution> SiteAsync(IPageBrowser page, Uri start, CancellationToken token)
+    public static async Task<Services.ToolExecution> SiteAsync(IPageBrowser page, Uri start, CancellationToken token, string? workspace = null)
     {
         var pending = new Queue<string>([start.GetLeftPart(UriPartial.Query)]);
         // «/» y «/index.html» son la misma página: revisarla dos veces duplicaba sus fallos.
@@ -68,7 +94,7 @@ internal static class PageAudit
             foreach (var link in result.Pages) if (seen.Add(Key(link))) pending.Enqueue(link);
         }
         output.Insert(0, $"Revisión visual de {reviewed} páginas en escritorio y móvil: {clean} sin fallos, {found.Count} fallos distintos.\n");
-        foreach (var (problem, pages) in found.OrderByDescending(p => p.Value.Count)) output.AppendLine($"- [{(pages.Count == reviewed && reviewed > 2 ? "todas" : string.Join(", ", pages))}] {problem}");
+        foreach (var (problem, pages) in found.OrderByDescending(p => p.Value.Count)) output.AppendLine($"- [{(pages.Count == reviewed && reviewed > 2 ? "todas" : string.Join(", ", pages))}] {Explain(problem, workspace)}");
         if (!painted) output.AppendLine(NotPainted);
         if (found.Count > 0) output.AppendLine("Añade cada fallo real a tu lista de tareas con todo_write, corrígelo en su causa y repite check hasta que no quede ninguno. Mira también una captura: esto no juzga el diseño.");
         return new Services.ToolExecution(output.ToString(), Summary: found.Count == 0 ? $"{reviewed} páginas sin fallos visibles" : $"{found.Count} fallos visibles en {reviewed} páginas");
@@ -84,6 +110,33 @@ internal static class PageAudit
           const name = e => e.tagName.toLowerCase() + (e.id ? '#' + e.id : typeof e.className === 'string' && e.className.trim() ? '.' + e.className.trim().split(/\s+/).slice(0, 2).join('.') : '');
           const rgba = c => { const m = /rgba?\(([^)]+)\)/.exec(c); if (!m) return null; const v = m[1].split(/[ ,\/]+/).filter(Boolean).map(Number); return [v[0], v[1], v[2], v.length > 3 ? v[3] : 1]; };
           const light = c => { const f = v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }; return .2126 * f(c[0]) + .7152 * f(c[1]) + .0722 * f(c[2]); };
+
+          const hex = c => { const v = rgba(c); return v ? '#' + v.slice(0, 3).map(n => Math.round(n).toString(16).padStart(2, '0')).join('') : c; };
+          // Peso de un selector (id, clase, etiqueta), para saber qué regla gana.
+          const weight = s => { s = s.replace(/:where\([^)]*\)/g, ''); const n = r => (s.match(r) || []).length; const ids = n(/#[\w-]+/g), cls = n(/\.[\w-]+|\[[^\]]*\]|(?<!:):(?!not|is|has)[\w-]+/g); return ids * 1e4 + cls * 100 + (s.replace(/\[[^\]]*\]|[.#:]+[\w-]+/g, ' ').match(/[a-z][\w-]*/gi) || []).length; };
+          // Reglas que ponen color a un elemento (o al padre del que lo hereda), de la que gana a la que menos pesa.
+          function colorRules(w, d, e) {
+            for (let n = e; n && n.nodeType === 1; n = n.parentElement) {
+              const found = []; let order = 0;
+              if (n.style && n.style.color) found.push({ text: `su atributo style`, rank: 1e8, order: 1e6 });
+              const walk = (rules, file) => { for (const r of rules) {
+                if (r.media && !w.matchMedia(r.media.mediaText).matches) continue;
+                if (r.selectorText && r.style && r.style.color) {
+                  let best = -1; for (const s of r.selectorText.split(/,(?![^(]*\))/)) try { if (n.matches(s.trim())) best = Math.max(best, weight(s)); } catch { }
+                  if (best >= 0) found.push({ text: `${file} «${r.selectorText.length > 70 ? r.selectorText.slice(0, 69) + '…' : r.selectorText}»`, rank: best + (r.style.getPropertyPriority('color') ? 1e9 : 0), order: order++ });
+                }
+                if (r.styleSheet) { try { walk(r.styleSheet.cssRules, r.href); } catch { } } else if (r.cssRules && r.cssRules.length) walk(r.cssRules, file);
+              } };
+              for (const sheet of d.styleSheets) { try { walk(sheet.cssRules, sheet.href ? decodeURI(new URL(sheet.href).pathname.split('/').pop()) : 'un <style> de la página'); } catch { } }
+              if (found.length) return { from: n, rules: found.sort((a, b) => b.rank - a.rank || b.order - a.order) };
+            }
+            return null;
+          }
+          const cause = (w, d, e, holder) => {
+            const hit = colorRules(w, d, e); if (!hit) return '';
+            const [first, second] = hit.rules;
+            return `. Texto ${hex(w.getComputedStyle(e).color)}, lo pone ${first.text}${hit.from === e ? '' : ' en ' + name(hit.from)}${second && hit.from === e ? `, que gana a ${second.text}` : ''}${holder ? `; el fondo es de ${name(holder)}` : ''}`;
+          };
 
           async function look(width, height, size) {
             const frame = document.createElement('iframe');
@@ -126,19 +179,19 @@ internal static class PageAudit
               if (opacity < .05) { if (painting) invisible.push([e, chain.find(p => +style(p).opacity < .05) || e]); continue; }
               const ink = rgba(s.color);
               if (ink && ink[3] > .5 && opacity > .6 && !/text/.test(s.webkitBackgroundClip || '') && s.webkitTextFillColor === s.color) {
-                let back = null, blend = null;
+                let back = null, blend = null, holder = null;
                 for (const p of chain.concat(d.documentElement)) {
                   const ps = style(p); if (ps.backgroundImage !== 'none') {
                     // En un degradado opaco se compara con todos sus colores.
                     const stops = /^linear-gradient/.test(ps.backgroundImage) && !/url\(|rgba\(/.test(ps.backgroundImage) ? (ps.backgroundImage.match(/rgb\([^)]+\)/g) || []).map(rgba) : [];
-                    if (stops.length) blend = stops; break;
+                    if (stops.length) { blend = stops; holder = p; } break;
                   }
-                  const c = rgba(ps.backgroundColor); if (c && c[3] > .95) { back = c; break; }
+                  const c = rgba(ps.backgroundColor); if (c && c[3] > .95) { back = c; holder = p; break; }
                   if (c && c[3] > .05 || /absolute|fixed|sticky/.test(ps.position)) { back = null; break; }
                   if (p === d.documentElement) back = [255, 255, 255, 1];
                 }
                 const against = blend || (back ? [back] : []);
-                if (against.length) { const a = light(ink), r = Math.max(...against.map(c => { const z = light(c); return (Math.max(a, z) + .05) / (Math.min(a, z) + .05); })); if (r < 2) pale.push([e, r]); }
+                if (against.length) { const a = light(ink), r = Math.max(...against.map(c => { const z = light(c); return (Math.max(a, z) + .05) / (Math.min(a, z) + .05); })); if (r < 2) pale.push([e, r, holder]); }
               }
               if (b.right > wide + 6 && b.left < wide && !chain.some(p => /auto|scroll|hidden|clip/.test(style(p).overflowX) && p !== d.body)) cut.push(e);
             }
@@ -159,8 +212,28 @@ internal static class PageAudit
               add(`Texto invisible (opacity 0) dentro de ${name(root)}: «${short(list.map(e => e.textContent).join(' · '))}». Suele faltar el script o la clase que lo muestra.`, size);
             }
             w.scrollTo({ top: 0, behavior: 'instant' }); await wait(60);
-            for (const [e, r] of pale.slice(0, 6)) add(`Texto casi ilegible en ${name(e)}: «${short(e.textContent)}» (contraste ${r.toFixed(1)}; mínimo 4,5)`, size);
-            if (page(d).scrollWidth > wide + 6) add(`La página se desborda a lo ancho (${page(d).scrollWidth} px en una ventana de ${wide})${cut.length ? ': ' + name(cut[0]) : ''}.`, size);
+            for (const [e, r, holder] of pale.slice(0, 6)) add(`Texto casi ilegible en ${name(e)}: «${short(e.textContent)}» (contraste ${r.toFixed(1)}; mínimo 4,5)${cause(w, d, e, holder)}`, size);
+            if (page(d).scrollWidth > wide + 6) {
+              // El que más sobresale, sin contar lo que un contenedor ya recorta. Se nombra el elemento y dónde está.
+              let far = null, edge = wide + 6;
+              for (const e of d.body.querySelectorAll('*')) {
+                const right = e.getBoundingClientRect().right; if (right <= edge || style(e).display === 'none' || style(e).position === 'fixed') continue;
+                if (parents(e).slice(1).some(p => p !== d.body && /auto|scroll|hidden|clip/.test(style(p).overflowX))) continue;
+                far = e; edge = right;
+              }
+              let extra = '';
+              // Un adorno ::before o ::after también ensancha la página y no aparece entre los elementos.
+              if (!far) for (const e of [d.body, ...d.body.querySelectorAll('*')]) for (const kind of ['::before', '::after']) {
+                const s = w.getComputedStyle(e, kind); if (s.content === 'none' || s.content === 'normal' || s.position !== 'absolute' || s.display === 'none') continue;
+                if (parents(e).some(p => p !== d.body && /auto|scroll|hidden|clip/.test(style(p).overflowX))) continue;
+                let base = e; while (base.parentElement && style(base).position === 'static') base = base.parentElement;
+                const m = s.transform.startsWith('matrix(') ? s.transform.slice(7).split(',').map(parseFloat) : [1, 0, 0, 1, 0, 0], size = parseFloat(s.width) || 0;
+                const right = base.getBoundingClientRect().left + (parseFloat(s.left) || 0) + size * (1 + Math.abs(m[0])) / 2 + m[4];
+                if (right > edge) { far = e; edge = right; extra = kind; }
+              }
+              const where = far && far.closest('header,footer,section,nav');
+              add(`La página se desborda a lo ancho en una ventana de ${wide} px${far ? `: ${name(far)}${extra}${where && where !== far ? ' (en ' + name(where) + ')' : ''} llega hasta ${Math.round(edge)} px` : cut.length ? ': ' + name(cut[0]) : ''}.`, size);
+            }
 
             for (const img of d.images) {
               const src = img.getAttribute('src');
@@ -198,7 +271,7 @@ internal static class PageAudit
             for (const area of d.querySelectorAll('header,footer')) {
               const missing = [...new Set([area, ...area.querySelectorAll('*')].flatMap(e => typeof e.className === 'string' ? e.className.split(/\s+/).filter(Boolean) : []))].filter(c => !known(c) && !/^(js-|is-|bi-)/.test(c));
               if (area.className && typeof area.className === 'string' && missing.some(c => area.classList.contains(c)) || missing.length > 2)
-                add(`${area.tagName === 'HEADER' ? 'Cabecera' : 'Pie'} con clases que no existen en el CSS: ${missing.slice(0, 8).join(', ')}. Usa la misma estructura que en una página que se vea bien.`, 'todas');
+                add(`${area.tagName === 'HEADER' ? 'Cabecera' : 'Pie'} con clases que no existen en el CSS: ${missing.slice(0, 8).join(', ')}. Usa la misma estructura que en una página que se vea bien o carga el CSS que las define.`, 'todas');
             }
           }
 
