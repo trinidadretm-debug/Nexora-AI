@@ -390,6 +390,7 @@ public sealed class CodeTools : IToolExecutor
         if ((guarded || state.PermissionMode == "assisted") && !await confirm(guarded ? "guardrail:Borrar carpeta" : "Gestionar archivos", summary))
             return "El usuario rechazó la operación.";
 
+        var scratch = action == "delete" && !isDirectory && IsScratchCapture(workspace, source);
         switch (action)
         {
             case "mkdir": Directory.CreateDirectory(source); break;
@@ -414,6 +415,31 @@ public sealed class CodeTools : IToolExecutor
                 if (File.Exists(destination)) OverwriteGuard.Note(destination!);
                 break;
         }
-        return new ToolExecution("Hecho: " + summary, Changed: action != "mkdir", Summary: summary);
+        return scratch
+            ? new ToolExecution($"Hecho: {summary}. Era una captura temporal que el proyecto no usa: no hace falta volver a comprobar nada por esto.", Summary: summary)
+            : new ToolExecution("Hecho: " + summary, Changed: action != "mkdir", Summary: summary);
+    }
+
+    /// <summary>
+    /// Captura temporal: algo de la carpeta de Playwright, o una imagen suelta en la raíz que ningún archivo del proyecto nombra.
+    /// Borrarla no cambia el proyecto, así que no obliga a repetir las comprobaciones. Ante la duda, cuenta como cambio.
+    /// </summary>
+    private static bool IsScratchCapture(string workspace, string file)
+    {
+        var relative = Relative(workspace, file).Replace('\\', '/');
+        if (relative.StartsWith(".playwright-mcp/", StringComparison.OrdinalIgnoreCase)) return true;
+        if (relative.Contains('/') || Path.GetExtension(file).ToLowerInvariant() is not (".png" or ".jpg" or ".jpeg" or ".webp")) return false;
+        var name = Path.GetFileNameWithoutExtension(file);
+        try
+        {
+            var read = 0;
+            foreach (var other in FileSearchTools.EnumerateFiles(workspace, workspace))
+            {
+                if (Path.GetExtension(other).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" or ".ico" or ".avif" or ".mp4" or ".webm" or ".woff" or ".woff2" or ".ttf" or ".zip" or ".pdf") continue;
+                if (++read > 1_500 || new FileInfo(other).Length > 2_000_000 || File.ReadAllText(other).Contains(name, StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
 }

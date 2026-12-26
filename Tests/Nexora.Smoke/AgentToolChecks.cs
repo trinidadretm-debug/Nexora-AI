@@ -564,6 +564,22 @@ internal static class AgentToolChecks
         var (checkingThread, _) = await Work("Revisa la web", [Tool("todo_write", new { items = new[] { new { text = "Verificar carrusel", status = "in_progress" }, new { text = "panel_browser check final", status = "pending" } } }), .. Enumerable.Range(0, 15).Select(i => Tool("workspace_search", new { query = "carrusel " + i }))]);
         require(checkingThread.Messages.Count(m => m.IsInternal && m.Content.Contains("rondas comprobando sin cerrar") && m.Content.Contains("panel_browser check final")) == 1
             && !checkingThread.Messages.Any(m => m.Content.Contains("rondas sin cambiar nada")), "si solo queda comprobar se le pide cerrar los pasos, no editar archivos");
+        // ---------- Motor: borrar una captura temporal no obliga a repetir la revisión
+        jumpTools.Extensions.Add(new CodeTools());
+        Put(".playwright-mcp/hero-foto.png", "x");
+        Put("captura-suelta.png", "x");
+        Put("portada-usada.png", "x");
+        Put("usa-portada.css", ".portada{background:url(portada-usada.png)}");
+        async Task<(bool Changed, bool Asked)> Removing(string path)
+        {
+            var (thread, _) = await Work("Limpia la carpeta", Tool("fs_manage", new { action = "delete", path }));
+            var done = thread.Messages.Single(m => m.ToolName == "fs_manage");
+            require(done.Content.StartsWith("Hecho:") && !File.Exists(Path.Combine(project, path)), "se borra " + path);
+            return (done.ToolChanged, thread.Messages.Any(m => m.IsInternal && m.Content.Contains("falta una comprobación satisfactoria")));
+        }
+        require(await Removing(".playwright-mcp/hero-foto.png") == (false, false) && await Removing("captura-suelta.png") == (false, false),
+            "borrar una captura temporal no pide repetir la comprobación");
+        require(await Removing("portada-usada.png") == (true, true) && await Removing("usa-portada.css") == (true, true), "borrar un archivo que la web usa sí la pide");
         // ---------- Motor: encargos grandes por etapas
         Put("etapas/app.js", "const etapa = 1;");
         require(TaskBrief.IsLarge("Desarrolla una página web completa." + new string('a', 2_600)) && TaskBrief.IsLarge("mi-web/\n" + string.Concat(Enumerable.Range(1, 9).Select(i => $"├── pagina{i}.html\n")))
