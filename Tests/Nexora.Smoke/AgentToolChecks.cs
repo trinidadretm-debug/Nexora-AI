@@ -340,7 +340,7 @@ internal static class AgentToolChecks
         longThread.Messages.Add(new() { Content = "continúa" });
         var reopened = JsonSerializer.Deserialize<TaskConversation>(JsonSerializer.Serialize(longThread))!;
         var kept = AgentEngine.RecentHistory(reopened);
-        require(kept[0].Content.Contains(order) && kept[0].Content.Contains("faltan páginas como hogar.html") && kept[0].Content.Contains("☐ Crear las páginas que faltan") && kept[^1].Content == "continúa",
+        require(kept[0].Content.Contains(order) && kept.Count(m => m.Content.Contains("faltan páginas como hogar.html")) == 1 && kept[0].Content.Contains("☐ Crear las páginas que faltan") && kept[^1].Content == "continúa",
             "tras cerrar y abrir, «continúa» conserva el encargo literal, las peticiones siguientes y las tareas pendientes");
         var tight = AgentEngine.RecentHistory(reopened, 12_000, 3_000);
         require(tight[0].Content.Contains("Crea la web completa") && tight[0].Content.Contains("ENTREGA-FINAL.zip") && tight.Sum(m => m.Content.Length) < 14_000 && tight[^1].Content == "continúa", "con poco contexto el encargo se recorta por el centro y el historial sigue cabiendo");
@@ -348,6 +348,38 @@ internal static class AgentToolChecks
         require(AgentEngine.RecentHistory(shortThread).Count == 3, "en conversaciones cortas no se repite nada");
 
         static string Tool(string name, object args) => Turn(new { content = "", tool_calls = new[] { new { id = Guid.NewGuid().ToString("N"), type = "function", function = new { name, arguments = JsonSerializer.Serialize(args) } } } });
+        // ---------- Motor: cada petición empieza igual que la anterior, para que el servidor reutilice lo que ya leyó
+        var cacheDir = Path.Combine(project, "reutilizar");
+        Directory.CreateDirectory(cacheDir);
+        for (var i = 0; i < 6; i++) File.WriteAllText(Path.Combine(cacheDir, $"nota{i}.txt"), string.Concat(Enumerable.Range(0, 30).Select(n => $"Línea {n} de la nota {i} con algo de texto\n")));
+        var steps = new List<string>();
+        for (var i = 0; i < 70; i++)
+            steps.Add(i % 7 == 3
+                ? Tool("workspace_write_file", new { path = $"salida{i}.txt", content = $"resultado {i}" })
+                : Tool("workspace_read_file", new { path = $"nota{i % 6}.txt", offset = i % 25 + 1 }));
+        for (var i = 0; i < 12; i++) steps.Add(Turn(new { content = "Terminado." }));
+        var cacheModel = new FixtureModel(new Queue<string>(steps));
+        var cacheState = new AppState { WorkspacePath = cacheDir, PermissionMode = "full", ProviderId = "ollama", Model = "auto", AutoCompact = false, McpEnabled = false };
+        var cacheTask = new TaskConversation { WorkspacePath = cacheDir };
+        cacheTask.Messages.Add(new() { Content = "Revisa las notas y apunta el resultado." });
+        await new AgentEngine(new ChatCompletionClient(new HttpClient(cacheModel)), native, journal).ExecuteAsync(
+            new AgentRun(cacheTask.Id, cacheTask.Messages[0].Content, RunProfile.From(cacheState)), cacheTask, cacheState, false,
+            (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
+        long resent = 0, conversation = 0;
+        for (var i = 1; i < cacheModel.RequestBodies.Count; i++)
+        {
+            using var previousRequest = JsonDocument.Parse(cacheModel.RequestBodies[i - 1]);
+            using var nextRequest = JsonDocument.Parse(cacheModel.RequestBodies[i]);
+            var old = previousRequest.RootElement.GetProperty("messages").EnumerateArray().Select(m => m.GetRawText()).ToArray();
+            var now = nextRequest.RootElement.GetProperty("messages").EnumerateArray().Select(m => m.GetRawText()).ToArray();
+            var same = 0;
+            while (same < old.Length && same < now.Length && old[same] == now[same]) same++;
+            conversation += now.Skip(1).Sum(m => (long)m.Length);
+            resent += now.Skip(Math.Max(1, same)).Sum(m => (long)m.Length);
+        }
+        Console.WriteLine($"REUTILIZACIÓN: {cacheModel.RequestBodies.Count} peticiones; conversación releída {100.0 * resent / conversation:0.0} %");
+        require(cacheModel.RequestBodies.Count > 60 && resent * 10 < conversation, "en un trabajo largo cada paso relee menos del 10 % de la conversación");
+
         var forgetful = new FixtureModel(new Queue<string>([
             Tool("todo_write", new { items = new[] { new { text = "Corregir estilos de las tarjetas", status = "in_progress" } } }),
             Tool("workspace_write_file", new { path = "tarjetas.css", content = ".tarjeta{color:red}" }),

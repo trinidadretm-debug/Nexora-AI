@@ -608,26 +608,29 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             for (var attempt = 0; ; attempt++)
             {
                 var started = false;
-                var taskContext = $"Objetivo de esta ejecución, proporcionado por el usuario:\n{run.Objective}\n"
-                    + StructureNote()
+                // Lo que cambia de una ronda a otra va al final de la petición: delante del historial obligaba al servidor a
+                // volver a leer toda la conversación en cada paso (con un modelo local, casi un minuto por acción).
+                var state = StructureNote()
                     + ListNote()
                     + (openPhases.Count > 0
                         ? $"Trabajas por etapas. Etapa actual: «{openPhases[0]}»; después quedan {openPhases.Count - 1}. Haz solo esta etapa, completa y de verdad: su lista de tareas con todo_write, un archivo por llamada y su comprobación. Lee solo los archivos que necesite. Al terminar llama a plan_complete y pasa a la siguiente sin esperar al usuario.\n"
                         : string.Empty)
-                    + (TaskBrief.IsFollowUp(run.Objective) ? "Es una continuación: lo que hay que terminar es el encargo que el usuario describió antes en este hilo. Léelo entero, mira qué archivos existen ya y sigue por lo que falte, no solo por el último detalle.\n" : string.Empty)
-                    + "Si eliges una herramienta y el propósito del paso no es evidente, acompaña la llamada con una frase breve que conecte la acción con el objetivo. Describe solo el trabajo observable.\n"
-                    + "Trabaja en ciclos pequeños: después de cada cambio en archivos o comando que pueda modificar el proyecto, inspecciona el resultado y ejecuta workspace_run_check antes de hacer otro cambio. Si falla, corrige el problema y vuelve a comprobar; no avances basándote en una comprobación fallida.\n"
                     + (requireToolCall
                         ? requiredTool == "plan_add"
                             ? "El usuario pidió crear un proyecto. Antes de escribir archivos, divide este objetivo en fases concretas y verificables (por ejemplo estructura, configuración, implementación, comprobación) y regístralas con plan_add. Usa entre 4 y 8 fases adaptadas al objetivo; no uses una lista genérica si no aplica. No marques ninguna completa al crear el plan.\n"
                             : "El usuario pidió un cambio en archivos del proyecto. La carpeta de trabajo seleccionada es la raíz: guarda allí con nombres relativos, salvo que el usuario haya indicado una subcarpeta; no inventes carpetas. Debes usar workspace_write_file o workspace_edit_file para guardar el código directamente; no respondas mostrando el código en el chat.\n"
                         : string.Empty)
+                    + (run.NeedsVerification && run.VerificationPassed != true
+                        ? "Falta una comprobación satisfactoria tras el último cambio. Si hay una prueba previa fallida, repite esa misma comprobación.\n"
+                        : string.Empty);
+                var taskContext = $"Objetivo de esta ejecución, proporcionado por el usuario:\n{run.Objective}\n"
+                    + (TaskBrief.IsFollowUp(run.Objective) ? "Es una continuación: lo que hay que terminar es el encargo que el usuario describió antes en este hilo. Léelo entero, mira qué archivos existen ya y sigue por lo que falte, no solo por el último detalle.\n" : string.Empty)
+                    + "Si eliges una herramienta y el propósito del paso no es evidente, acompaña la llamada con una frase breve que conecte la acción con el objetivo. Describe solo el trabajo observable.\n"
+                    + "Trabaja en ciclos pequeños: después de cada cambio en archivos o comando que pueda modificar el proyecto, inspecciona el resultado y ejecuta workspace_run_check antes de hacer otro cambio. Si falla, corrige el problema y vuelve a comprobar; no avances basándote en una comprobación fallida.\n"
                     + (trackProjectPlan
                         ? "Este proyecto tiene un plan persistente por fases. Consulta plan_list si necesitas recuperar el estado. Completa una fase con plan_complete únicamente cuando los entregables de esa fase estén escritos en el proyecto y la comprobación pertinente haya pasado; si no hay prueba automatizable, inspecciona los archivos y explica esa limitación. Mantén incompletas las fases pendientes o bloqueadas.\n"
                         : string.Empty)
-                    + (run.NeedsVerification && run.VerificationPassed != true
-                        ? "El estado del motor indica que falta una comprobación satisfactoria tras el último cambio. Si hay una prueba previa fallida, repite esa misma comprobación."
-                        : "Para corregir un proyecto, reproduce el fallo, cambia lo mínimo y vuelve a comprobarlo.")
+                    + "Para corregir un proyecto, reproduce el fallo, cambia lo mínimo y vuelve a comprobarlo."
                     + "\n" + LanguageHint.Instruction(language);
                 settings.ReplyLanguage = language;
                 // LM Studio reports the actual loaded context window. Use it to compact and trim local histories too.
@@ -678,8 +681,11 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                     }
                 }
                 var (history, tools) = budget is { } limit
-                    ? ContextBudget.Fit(task, definitions, limit, taskContext)
-                    : (RecentHistory(task), definitions);
+                    ? ContextBudget.Fit(task, definitions, limit, taskContext, state)
+                    // Un servidor local no dice cuánto contexto tiene cargado: se le manda algo menos que a la nube.
+                    : (RecentHistory(task, provider.IsLocal ? 72_000 : 96_000), definitions);
+                if (state.Length > 0)
+                    history = [.. history, new ConversationMessage { Role = "user", IsInternal = true, Content = "Estado actual del trabajo (nota automática de Nexora, no es una petición nueva):\n" + state.TrimEnd() }];
                 // Local servers: Fit already reserves room for the reply. Capping max_tokens would cut off the
                 // reasoning of distilled models and truncate large workspace_write_file arguments.
                 settings.MaxOutputTokens = budget is { } max && !provider.IsLocal ? ContextBudget.MaxOutputFor(max) : null;
@@ -961,7 +967,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
     private static ConversationMessage[] RecentMessages(TaskConversation task, int maxChars, int perMessage, out HashSet<ConversationMessage> sent)
     {
         // Los mensajes ya cubiertos por el resumen de compactación no se reenvían.
-        var messages = task.Messages.Skip(Math.Min(task.SummarizedCount, task.Messages.Count)).TakeLast(40).ToArray();
+        var messages = task.Messages.Skip(Math.Min(task.SummarizedCount, task.Messages.Count)).ToArray();
         var units = new List<IReadOnlyList<ConversationMessage>>();
         for (var i = 0; i < messages.Length; i++)
         {
@@ -981,19 +987,19 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             else if (message.Role is "user" or "assistant") units.Add([message]);
         }
 
-        var total = 0;
-        var retained = new List<IReadOnlyList<ConversationMessage>>();
-        for (var i = units.Count - 1; i >= 0; i--)
+        // Si no cabe todo, el principio avanza a saltos y no un mensaje en cada ronda: mientras no se mueve, el servidor
+        // reutiliza lo que ya leyó. El último paso se conserva siempre, aunque él solo pase del límite.
+        int Size(IReadOnlyList<ConversationMessage> unit) => unit.Sum(message => 40 + Math.Min(perMessage, message.Content.Length)
+            + (message.ToolCalls?.Sum(call => call.Function.Arguments.Length) ?? 0));
+        var excess = units.Sum(Size) - maxChars;
+        var first = 0;
+        if (excess > 0)
         {
-            var size = units[i].Sum(message => Math.Min(perMessage, message.Content.Length)
-                + (message.ToolCalls?.Sum(call => call.Function.Arguments.Length) ?? 0));
-            // The newest unit is always kept (already clipped per message); otherwise an oversized
-            // last step would leave the model without the latest user request or tool result.
-            if (total + size > maxChars && retained.Count > 0) break;
-            total += size;
-            retained.Add(units[i]);
+            var step = Math.Max(1, maxChars / 4);
+            var drop = (excess + step - 1) / step * step;
+            for (var dropped = 0; first < units.Count - 1 && dropped < drop; first++) dropped += Size(units[first]);
         }
-        retained.Reverse();
+        var retained = units.Skip(first).ToList();
         if (retained.Count > 0 && retained[0][0].Role != "user")
         {
             var lastUser = messages.LastOrDefault(message => message.Role == "user");

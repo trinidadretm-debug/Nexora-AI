@@ -59,7 +59,7 @@ internal static partial class ContextBudget
 
     /// <summary>Devuelve historial y herramientas recortados para caber en <paramref name="budget"/> tokens.</summary>
     public static (IReadOnlyList<ConversationMessage> History, IReadOnlyList<JsonElement> Tools) Fit(
-        TaskConversation task, IReadOnlyList<JsonElement> definitions, int budget, string taskContext)
+        TaskConversation task, IReadOnlyList<JsonElement> definitions, int budget, string taskContext, string state = "")
     {
         var used = new HashSet<string>(StringComparer.Ordinal);
         lock (task.Messages)
@@ -69,7 +69,10 @@ internal static partial class ContextBudget
         // Las herramientas MCP que aún no se han usado en el hilo son las primeras en salir: sus esquemas pesan mucho.
         var tools = definitions.Where(d => !IsMcp(d) || used.Contains(NameOf(d))).Select(Compact).ToList();
         var maxOut = MaxOutputFor(budget);
-        int Available() => budget - maxOut - FixedOverhead - Tokens(taskContext) - tools.Sum(t => Tokens(t.GetRawText()));
+        // La nota de estado cambia en cada ronda: se le reserva un hueco fijo para que el historial no se recorte distinto
+        // cada vez, lo que obligaría al servidor a releerlo entero.
+        var note = budget < 12_000 ? Tokens(state) : (Tokens(state) / 300 + 1) * 300;
+        int Available() => budget - maxOut - FixedOverhead - Tokens(taskContext) - note - tools.Sum(t => Tokens(t.GetRawText()));
         // Con poco contexto (modelos locales), las herramientas de apoyo que el hilo no ha usado dejan sitio al historial.
         if (Available() < 3_500) tools = tools.Where(t => !Optional.Contains(NameOf(t)) || used.Contains(NameOf(t))).ToList();
         if (Available() < 900) tools = tools.Where(t => !IsMcp(t)).ToList();

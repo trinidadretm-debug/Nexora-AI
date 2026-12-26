@@ -91,8 +91,11 @@ public sealed class ChatCompletionClient(HttpClient? httpClient = null)
         }
         if (!string.IsNullOrEmpty(taskContext))
             messages.Add(new() { ["role"] = "user", ["content"] = taskContext });
-        // Solo los dos últimos mensajes con imágenes las reenvían: cada imagen consume mucho contexto.
-        var withImages = history.Where(m => m.Role == "user" && m.Images is { Count: > 0 }).TakeLast(2).ToHashSet();
+        // Solo los últimos mensajes con imágenes las reenvían: cada imagen consume mucho contexto. Se retiran de tres en
+        // tres, porque quitar una en cada captura obliga a releer todo lo que venía detrás; con contexto limitado, solo dos.
+        var pictures = history.Where(m => m.Role == "user" && m.Images is { Count: > 0 }).ToList();
+        var roomy = provider.Id != "lmstudio" && settings.MaxOutputTokens is null;
+        var withImages = pictures.Skip(roomy ? Math.Max(0, pictures.Count - 2) / 3 * 3 : Math.Max(0, pictures.Count - 2)).ToHashSet();
         foreach (var message in history)
         {
             object content = message.Role == "tool"
