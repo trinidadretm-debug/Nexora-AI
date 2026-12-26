@@ -34,10 +34,12 @@ internal static partial class TaskBrief
             result.AppendLine("Peticiones del usuario en este hilo, copiadas literalmente y en orden. Siguen vigentes aunque ya no veas el resto de la conversación; si dos se contradicen, manda la más reciente:");
             foreach (var text in keep.Where(t => t is not null)) result.AppendLine("<peticion>").AppendLine(text).AppendLine("</peticion>");
         }
-        if (LastTodo(messages) is { } todo && !sent.Contains(todo) && OpenSteps(todo.Content).Count > 0)
-            result.AppendLine("Última lista de tareas, con pasos sin terminar:").AppendLine(ToolArguments.LimitHeadTail(todo.Content.Trim(), 3_000));
-        if (LastPlan(messages) is { } plan && !sent.Contains(plan) && OpenPhases(plan.Content).Count > 0)
-            result.AppendLine("Etapas del encargo ([x] hechas):").AppendLine(plan.Content.Trim());
+        // Lo anterior al historial enviado no cambia mientras el agente avanza: si esta parte variase, el servidor releería todo.
+        var earlier = messages.Where(m => !sent.Contains(m)).ToList();
+        if (LastTodo(earlier) is { } todo && OpenSteps(todo.Content).Count > 0)
+            result.AppendLine("Última lista de tareas, con pasos sin terminar (si más abajo hay otra, vale la más reciente):").AppendLine(ToolArguments.LimitHeadTail(todo.Content.Trim(), 3_000));
+        if (LastPlan(earlier) is { } plan && OpenPhases(plan.Content).Count > 0)
+            result.AppendLine("Etapas del encargo ([x] hechas; si más abajo aparecen otra vez, vale lo más reciente):").AppendLine(plan.Content.Trim());
         return result.ToString().TrimEnd();
     }
 
@@ -96,10 +98,26 @@ internal static partial class TaskBrief
         return (null, []);
     }
 
+    /// <summary>
+    /// El usuario dio una estructura y después dijo que no se creen más páginas o que la web ya está hecha: deja de ser obligatoria,
+    /// salvo que más tarde vuelva a decir que faltan.
+    /// </summary>
+    private static bool StructureClosed(IReadOnlyList<ConversationMessage> messages)
+    {
+        foreach (var message in messages.Reverse().Where(m => m is { Role: "user", IsInternal: false }))
+        {
+            if (Structure([message]).Paths.Count > 0) return false;
+            if (NoNewFiles().IsMatch(message.Content)) return true;
+            if (MissingFiles().IsMatch(message.Content)) return false;
+        }
+        return false;
+    }
+
     /// <summary>Lo que pide la estructura del usuario y todavía no existe en el proyecto.</summary>
     public static List<string> Missing(IReadOnlyList<ConversationMessage> messages, string? workspace)
     {
         if (string.IsNullOrWhiteSpace(workspace) || !Directory.Exists(workspace)) return [];
+        if (StructureClosed(messages)) return [];
         var (root, paths) = Structure(messages);
         // El árbol puede empezar en la carpeta del proyecto o en una subcarpeta con ese nombre.
         var bases = new List<string> { workspace };
@@ -202,7 +220,11 @@ internal static partial class TaskBrief
     private static partial Regex Build();
     [GeneratedRegex(@"^\W*(?:contin[uú]\w*|rea[nu]+d\w*|retom\w*|prosig\w*|resume|sigue|dale|adelante|ok|okay|vale|s[ií]|gracias|continue|go on)\W*$", RegexOptions.IgnoreCase)]
     private static partial Regex OnlyContinue();
-    [GeneratedRegex(@"^\W*(?:revis\w*|comprob\w*|comprueb\w*|prob\w*|prueb\w*|verific\w*|valid\w*|repet\w*|repit\w*|pasar|ejecut\w*|levant\w*|inici\w*|arranc\w*|det[eé]n\w*|abr\w*|analiz\w*|audit\w*|leer|leo|lee|estudi\w*|inspec\w*|investig\w*|explor\w*|mir\w*|ver|busc\w*|identific\w*|detect\w*|localiz\w*|encontr\w*|diagnos\w*|captur\w*|entend\w*|evalu\w*|compar\w*|entreg\w*|expli\w*|resum\w*|inform\w*|respond\w*|pregunt\w*|confirm\w*|plan\w*|decid\w*|list\w*|check\w*|review\w*|verify\w*|test\w*|run\w*|read\w*|open\w*|find\w*|start\w*|explain\w*|deliver\w*)\b", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\bno\s+(?:me\s+|la\s+|lo\s+|las\s+|los\s+)?(?:cre(?:es|ar|e)|a[nñ]ad(?:as|ir)|agregues|reconstruyas|rehagas)\b[^.\n]{0,40}\b(?:p[aá]ginas?|archivos?|carpetas?)\b|\bno\s+(?:la|lo)\s+(?:reconstruyas|rehagas)\b|\b(?:web|p[aá]gina|proyecto|sitio)\s+ya\s+est[aá]\s+(?:hech|terminad|complet)\w*|\b(?:do not|don't)\s+(?:create|add)\b[^.\n]{0,40}\b(?:pages?|files?|folders?)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex NoNewFiles();
+    [GeneratedRegex(@"\bfalta\w*\b[^.\n]{0,40}\b(?:p[aá]ginas?|archivos?|carpetas?)\b|\bmissing\b[^.\n]{0,40}\b(?:pages?|files?|folders?)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex MissingFiles();
+    [GeneratedRegex(@"^\W*(?:panel_browser|workspace_run_check|server_\w+|http_request|revis\w*|comprob\w*|comprueb\w*|prob\w*|prueb\w*|verific\w*|valid\w*|repet\w*|repit\w*|pasar|ejecut\w*|levant\w*|inici\w*|arranc\w*|det[eé]n\w*|abr\w*|analiz\w*|audit\w*|leer|leo|lee|estudi\w*|inspec\w*|investig\w*|explor\w*|mir\w*|ver|busc\w*|identific\w*|detect\w*|localiz\w*|encontr\w*|diagnos\w*|captur\w*|entend\w*|evalu\w*|compar\w*|entreg\w*|expli\w*|resum\w*|inform\w*|respond\w*|pregunt\w*|confirm\w*|plan\w*|decid\w*|list\w*|check\w*|review\w*|verify\w*|test\w*|run\w*|read\w*|open\w*|find\w*|start\w*|explain\w*|deliver\w*)\b", RegexOptions.IgnoreCase)]
     private static partial Regex LookStep();
     // Archivos que solo se arreglan cambiándolos a ellos; un fallo de una página puede estar en su HTML, su CSS o su script.
     [GeneratedRegex(@"[\w./\\-]+\.(?:txt|xml|json|md|ya?ml|sql|htaccess|toml|ini)\b", RegexOptions.IgnoreCase)]

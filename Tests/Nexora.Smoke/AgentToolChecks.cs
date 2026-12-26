@@ -413,6 +413,10 @@ internal static class AgentToolChecks
         var structure = TaskBrief.Structure([new() { Content = tree }, new() { Content = "continúa -- por favor" }]);
         require(structure.Root == "mi-web" && string.Join("|", structure.Paths) == "index.html|hogar.html|assets/|assets/css/|assets/css/style.css|assets/images/|assets/images/logo.svg|assets/fonts/|README.md", "entiende el árbol de carpetas que escribe el usuario");
         Put("sitio/index.html", "<h1>x</h1>"); Put("sitio/assets/css/style.css", "a{}");
+        List<string> Later(params string[] said) => TaskBrief.Missing([new() { Content = tree }, .. said.Select(text => new ConversationMessage { Content = text })], Path.Combine(project, "sitio"));
+        require(Later("La web ya está hecha: no la reconstruyas ni crees páginas nuevas.", "Reanudar").Count == 0 && Later("No crees páginas nuevas.").Count == 0
+            && Later("Reanudar").Count == 5 && Later("No crees páginas nuevas.", "faltan páginas como hogar.html").Count == 5 && Later("Cambia el logo, no se ve").Count == 5,
+            "la estructura deja de reclamarse si el usuario dice que no se creen más páginas");
         require(string.Join("|", TaskBrief.Missing([new() { Content = tree }], Path.Combine(project, "sitio"))) == "hogar.html|assets/images/|assets/images/logo.svg|assets/fonts/|README.md", "sabe qué falta de esa estructura en el disco");
         var structured = new TaskConversation { WorkspacePath = project, Messages = [new() { Content = tree }] };
         var builder = new FixtureModel(new Queue<string>([Tool("workspace_write_file", new { path = "index.html", content = "<h1>Hola</h1>" }), Turn(new { content = "Listo." }), Turn(new { content = "Listo." }), Turn(new { content = "Listo." }), Turn(new { content = "Listo." })]));
@@ -556,6 +560,10 @@ internal static class AgentToolChecks
         var (asker, _) = await Work("Explica la web", [.. Enumerable.Range(0, 14).Select(i => Tool("workspace_search", new { query = "botón " + i }))]);
         require(idleThread.Messages.Count(m => m.IsInternal && m.Content.Contains("rondas sin cambiar nada") && m.Content.Contains("«Corregir botones sin CSS» sigue sin hacer")) == 1
             && !asker.Messages.Any(m => m.Content.Contains("rondas sin cambiar nada")), "si solo lee y hay un arreglo pendiente se le pide que edite; en una consulta no");
+        // ---------- Motor: comprobar sin parar tampoco
+        var (checkingThread, _) = await Work("Revisa la web", [Tool("todo_write", new { items = new[] { new { text = "Verificar carrusel", status = "in_progress" }, new { text = "panel_browser check final", status = "pending" } } }), .. Enumerable.Range(0, 15).Select(i => Tool("workspace_search", new { query = "carrusel " + i }))]);
+        require(checkingThread.Messages.Count(m => m.IsInternal && m.Content.Contains("rondas comprobando sin cerrar") && m.Content.Contains("panel_browser check final")) == 1
+            && !checkingThread.Messages.Any(m => m.Content.Contains("rondas sin cambiar nada")), "si solo queda comprobar se le pide cerrar los pasos, no editar archivos");
         // ---------- Motor: encargos grandes por etapas
         Put("etapas/app.js", "const etapa = 1;");
         require(TaskBrief.IsLarge("Desarrolla una página web completa." + new string('a', 2_600)) && TaskBrief.IsLarge("mi-web/\n" + string.Concat(Enumerable.Range(1, 9).Select(i => $"├── pagina{i}.html\n")))

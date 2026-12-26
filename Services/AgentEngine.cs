@@ -52,6 +52,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
         // Etapas sin cerrar del encargo y aviso de que acaba de cerrarse una.
         List<string> openPhases = [];
         var stageFinished = false;
+        var structureNotes = 0;
         var hasUnverifiedChange = false;
         var checkPassedSinceChange = false;
         var localContextLimit = (int?)null;
@@ -143,6 +144,8 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
             // Lecturas desde el último cambio, para no quedarse releyendo lo mismo sin empezar a corregir.
             var seenReads = new HashSet<string>(StringComparer.Ordinal);
             int rereads = 0, idleRounds = 0, idleNudges = 0;
+            // Rondas sin cambiar archivos ni cerrar pasos, aunque haya clics y capturas de por medio.
+            int openRounds = 0, openNudges = 0;
             var fileWriteNudges = 0;
             for (var round = 0; round < rounds; round++)
             {
@@ -413,7 +416,9 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                             changedSinceList.Clear();
                         }
                         lastList = result.Text;
-                        trackedTasks = TaskBrief.OpenSteps(result.Text);
+                        var stillOpen = TaskBrief.OpenSteps(result.Text);
+                        if (stillOpen.Count < trackedTasks.Count) openRounds = -1;
+                        trackedTasks = stillOpen;
                         pendingSteps = trackedTasks.ToList();
                         openTasks = trackedTasks.ToArray();
                     }
@@ -433,6 +438,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                     if (result.Changed)
                     {
                         changedFiles = true;
+                        openRounds = -1;
                         run.NeedsVerification = true;
                         run.VerificationPassed = null;
                         hasUnverifiedChange = true;
@@ -525,7 +531,15 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                     idleNudges++;
                     journal.Record(run, "reading_loop", "Muchas lecturas sin ningún cambio", $"{idleRounds} rondas, {rereads} lecturas repetidas");
                     warning = (warning is null ? string.Empty : warning + "\n") + $"Llevas {idleRounds} rondas sin cambiar nada{(rereads > 0 ? $" y has repetido {rereads} lecturas" : string.Empty)}, y «{waiting}» sigue sin hacer. No vuelvas a leer lo que ya has leído: tu siguiente acción debe ser editar el archivo que lo causa con workspace_edit_file o workspace_multi_edit, aunque sea solo una parte. Si algo te lo impide, dilo.";
-                    idleRounds = rereads = 0;
+                    idleRounds = rereads = openRounds = 0;
+                }
+                // Solo queda comprobar y no termina de cerrarlo: se le pide una única comprobación y acabar.
+                else if (++openRounds >= 14 && openNudges < 3 && openTasks.Length > 0 && TaskBrief.WaitingChange(lastList) is null)
+                {
+                    openNudges++;
+                    journal.Record(run, "checking_loop", "Muchas comprobaciones sin cerrar ningún paso", $"{openRounds} rondas; quedan {openTasks.Length}");
+                    warning = (warning is null ? string.Empty : warning + "\n") + $"Llevas {openRounds} rondas comprobando sin cerrar ningún paso ni cambiar nada. Solo falta: {string.Join("; ", openTasks)}. Haz ahora, una sola vez, la comprobación que falte de cada uno; no repitas las que ya salieron bien. Si algo falla, corrígelo; si no, márcalos con todo_write y responde al usuario con el resultado.";
+                    openRounds = 0;
                 }
                 if (warning is not null)
                     await SaveAsync(new ConversationMessage { Role = "user", Content = warning }, display: false);
@@ -610,7 +624,8 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 var started = false;
                 // Lo que cambia de una ronda a otra va al final de la petición: delante del historial obligaba al servidor a
                 // volver a leer toda la conversación en cada paso (con un modelo local, casi un minuto por acción).
-                var state = StructureNote()
+                // La estructura se recuerda solo al empezar: repetida en cada paso, el modelo gastaba el turno en discutirla.
+                var state = (structureNotes++ < 3 ? StructureNote() : string.Empty)
                     + ListNote()
                     + (openPhases.Count > 0
                         ? $"Trabajas por etapas. Etapa actual: «{openPhases[0]}»; después quedan {openPhases.Count - 1}. Haz solo esta etapa, completa y de verdad: su lista de tareas con todo_write, un archivo por llamada y su comprobación. Lee solo los archivos que necesite. Al terminar llama a plan_complete y pasa a la siguiente sin esperar al usuario.\n"
@@ -682,8 +697,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                 }
                 var (history, tools) = budget is { } limit
                     ? ContextBudget.Fit(task, definitions, limit, taskContext, state)
-                    // Un servidor local no dice cuánto contexto tiene cargado: se le manda algo menos que a la nube.
-                    : (RecentHistory(task, provider.IsLocal ? 72_000 : 96_000), definitions);
+                    : (RecentHistory(task), definitions);
                 if (state.Length > 0)
                     history = [.. history, new ConversationMessage { Role = "user", IsInternal = true, Content = "Estado actual del trabajo (nota automática de Nexora, no es una petición nueva):\n" + state.TrimEnd() }];
                 // Local servers: Fit already reserves room for the reply. Capping max_tokens would cut off the
