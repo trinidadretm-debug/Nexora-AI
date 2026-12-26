@@ -33,12 +33,12 @@ internal static class AuditRegressions
             "Get-ChildItem . -Recurse | Remove-Item -Force", "git push origin --delete main", "git push origin :main", "git restore .",
             "git checkout .", "git checkout -- src/app.js", "git -C web reset --hard", "git clean --force", "git stash clear", "shutdown -s -t 0", "shutdown /f /r",
             "mysql -u root -e \"DROP DATABASE IF EXISTS tienda\"", "powershell -enc AAAA ", "robocopy a b /MIR",
-            "rm -rf dist", "git push --force", "git reset --hard HEAD~1", "Remove-Item x -Recurse"
+            "rm -rf dist", "npx --yes skills add autor/repo@x --agent universal --copy -y", "npx skills@latest update -y", "cd web; skills a autor/repo", "npx.cmd skills use autor/repo@x", "git push --force", "git reset --hard HEAD~1", "Remove-Item x -Recurse"
         ];
         string[] safe =
         [
             "git status", "git restore --staged app.css", "git checkout -b nueva", "git checkout main", "git push origin main", "git stash",
-            "git switch main", "git add -A", "npm run build", "Get-ChildItem -Recurse", "Get-ChildItem -Recurse | Select-Object Name", "shutdown /a", "curl http://localhost:8000",
+            "git switch main", "git add -A", "npm run build", "npx --yes skills find react performance", "npx skills check", "git add skills", "cd skills; npm install", "Get-ChildItem -Recurse", "Get-ChildItem -Recurse | Select-Object Name", "shutdown /a", "curl http://localhost:8000",
             "mysql -u root -e \"CREATE DATABASE tienda\"", "Remove-Item a.txt", "powershell -ExecutionPolicy Bypass -File a.ps1", "robocopy a b /E"
         ];
         var missed = dangerous.Where(command => Guardrails.Check(command) is null).ToList();

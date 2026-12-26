@@ -412,6 +412,31 @@ internal static class AgentToolChecks
             catch (InvalidDataException) { voicesRefused++; }
         }
         require(voicesRefused == 2 && !LocalSpeech.Voices.Any(LocalSpeech.IsInstalled) && !Directory.EnumerateFiles(LocalSpeech.Root, "*", SearchOption.AllDirectories).Any(), "una descarga de voz que no coincide con la original se descarta");
+        var dictationRefused = false;
+        try { await LocalSpeech.InstallAsync(LocalSpeech.Dictation, http: new HttpClient(new FakeDownload())); } catch (InvalidDataException) { dictationRefused = true; }
+        require(dictationRefused && !LocalSpeech.IsInstalled(LocalSpeech.Dictation), "una descarga del dictado que no coincide con la original se descarta");
+        // ---------- Dictado: separa frases por pausas aunque haya ruido de fondo o el micrófono esté bajo
+        List<float[]> Split(float voice, float noise, params (double Seconds, bool Speech)[] parts)
+        {
+            var random = new Random(7);
+            var audio = parts.SelectMany(part => Enumerable.Range(0, (int)(part.Seconds * SpeechToText.SampleRate)).Select(i =>
+                (float)(noise * (random.NextDouble() * 2 - 1) + (part.Speech ? voice * Math.Sin(i * 0.08) * (0.6 + 0.4 * Math.Sin(i * 0.0015)) : 0)))).ToArray();
+            var splitter = new PhraseSplitter();
+            var phrases = audio.Chunk(1_600).SelectMany(chunk => splitter.Add(chunk)).ToList();
+            if (splitter.Finish() is { } last) phrases.Add(last);
+            return phrases;
+        }
+        (double, bool)[] talk = [(1, false), (2, true), (1.5, false), (0.6, true), (0.4, false), (1, true), (1.2, false), (1, true)];
+        require(Split(0.3f, 0.002f, talk).Count == 3 && Split(0.012f, 0.0005f, talk).Count == 3 && Split(0.3f, 0.03f, talk).Count == 3
+            && Split(0, 0.002f, (5, false)).Count == 0 && Split(0, 0, (5, false)).Count == 0 && Split(0.3f, 0.002f, (1, false), (0.05, true), (2, false)).Count == 0
+            && Split(0.3f, 0.002f, (1, false), (60, true)) is { Count: 3 } endless && endless.All(p => p.Length <= 28 * SpeechToText.SampleRate), "el dictado separa las frases por pausas y descarta ruidos y silencios");
+        require(SpeechToText.Name().Replace("Mexora, continúa. Next hora, para. Mixora", "Nexora") == "Nexora, continúa. Nexora, para. Nexora" && !SpeechToText.Name().IsMatch("La próxima hora mejora"), "el dictado escribe bien el nombre de Nexora");
+        // Ruido que sube y baja sin parar: antes no se detectaba la pausa y todo quedaba en una sola frase.
+        var uneven = new PhraseSplitter();
+        var gust = new Random(3);
+        var windy = Enumerable.Range(0, 8 * SpeechToText.SampleRate).Select(i => (float)(0.02 * (gust.NextDouble() * 2 - 1) * (0.15 + 1.5 * Math.Pow(Math.Sin(i * 0.0004), 2))
+            + (i is > 20_000 and < 60_000 ? 0.1 * Math.Sin(i * 0.08) : 0))).ToArray();
+        require(windy.Chunk(1_600).SelectMany(chunk => uneven.Add(chunk)).Any(p => p.Length is > 40_000 and < 75_000), "el dictado detecta la pausa aunque el ruido de fondo suba y baje");
         // ---------- Un resumen del historial copiado por el modelo no se guarda como archivo
         var wholePage = "<!DOCTYPE html>\n<title>Privacidad</title>\n" + string.Concat(Enumerable.Repeat("<p>Texto de la política.</p>\n", 300)) + "</html>";
         string Copied(string path) => JsonDocument.Parse(AgentEngine.ClipArguments(JsonSerializer.Serialize(new { path, content = wholePage }), 2_000)).RootElement.GetProperty("content").GetString()!;
@@ -766,6 +791,16 @@ internal static class AgentToolChecks
                 known.UnionWith(executor.GetDefinitions(every).Select(d => d.GetProperty("function").GetProperty("name").GetString()!));
             var unknown = bundled.SelectMany(s => System.Text.RegularExpressions.Regex.Matches(File.ReadAllText(s.Path), @"`((?:android|workspace|fs|code|git|web|plan|panel|lab|server|image|app|computer|skill|subagent|project|http|ask|view|terminal|file)_[a-z_]+)`").Select(m => m.Groups[1].Value)).Where(t => !known.Contains(t)).Distinct().ToList();
             require(bundled.Count is >= 25 and <= SessionTools.MaxSkills && bundled.All(s => s.Bundled && !s.Own && s.Description.Length is > 30 and < 300 && SkillStore.Slug(s.Name) == s.Name), $"Nexora incluye {bundled.Count} habilidades con descripción");
+            // Solo se le pide buscar fuera a quien puede hacerlo y preguntar.
+            async Task<bool> Searches(bool canAsk, bool web)
+            {
+                var searching = new AppState { WorkspacePath = dir, PermissionMode = "full", TerminalEnabled = true, WebEnabled = web };
+                var reply = new RecordingReply("text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n");
+                var tools = new IToolExecutor[] { new SessionTools(canAsk ? (_, _, _) => Task.FromResult<string?>("") : null), new TerminalTool(), new WebTools() }.SelectMany(t => t.GetDefinitions(searching)).ToList();
+                await new ChatCompletionClient(new HttpClient(reply)).CompleteTurnAsync(searching, [new() { Content = "hola" }], tools, CancellationToken.None, _ => { });
+                return reply.RequestBody.Contains("carga find-skills sin que te lo pidan");
+            }
+            require(await Searches(true, true) && !await Searches(false, true) && !await Searches(true, false), "el agente busca habilidades por su cuenta solo si tiene internet y puede pedir permiso");
             require(unknown.Count == 0, "las habilidades incluidas solo citan herramientas que existen" + string.Concat(unknown.Select(u => " " + u)));
             var foreign = await call("skill_load", new { name = "fullstack-app-builder" });
             require(foreign.Text.Contains("$ARGUMENTS es lo que el usuario escribió después de /fullstack-app-builder") && foreign.Text.Contains("Bash → terminal_run") && !(await call("skill_load", new { name = "debug" })).Text.Contains("[Nexora]"), "las habilidades de otros agentes se adaptan a Nexora");

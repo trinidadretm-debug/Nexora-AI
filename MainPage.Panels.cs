@@ -399,26 +399,60 @@ public sealed partial class MainPage
     // ------------------------------------------------------------ Dictado por micrófono
 
     private Views.Dictation? _dictation;
+    private bool _dictationBusy;
 
     private async void MicButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_dictation?.IsListening == true) { await _dictation.StopAsync(); SetDictating(false); return; }
-        _dictation ??= CreateDictation();
-        Views.SpeechReader.Stop();   // que la lectura en voz alta no se cuele en el dictado
-        SetDictating(true);
-        if (await _dictation.StartAsync() is { } problem)
+        if (_dictation?.IsListening == true) { DictationText.Text = "Escribiendo lo último…"; _dictation.Stop(); return; }
+        if (_dictationBusy) return;
+        _dictationBusy = true;
+        try
         {
-            SetDictating(false);
-            Notify(problem, true);
-            if (problem.Contains("Privacidad", StringComparison.Ordinal))
-                await Launcher.LaunchUriAsync(new Uri(problem.Contains("Micrófono", StringComparison.Ordinal) ? "ms-settings:privacy-microphone" : "ms-settings:privacy-speech"));
+            if (!Views.Dictation.IsInstalled && !await InstallDictationAsync()) return;
+            _dictation ??= CreateDictation();
+            Views.SpeechReader.Stop();   // que la lectura en voz alta no se cuele en el dictado
+            SetDictating(true);
+            if (await _dictation.StartAsync() is { } problem) { SetDictating(false); Notify(problem, true); }
         }
+        catch (Exception error) { SetDictating(false); Notify("No se pudo iniciar el dictado: " + error.Message, true); }
+        finally { _dictationBusy = false; }
+    }
+
+    /// <summary>La primera vez se baja el modelo, con permiso del usuario y mostrando el avance.</summary>
+    private async Task<bool> InstallDictationAsync()
+    {
+        var pack = Services.LocalSpeech.Dictation;
+        var dialog = CreateDialog("Preparar el dictado", new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            Text = $"Para escribir lo que dices, Nexora necesita descargar una sola vez {pack.Megabytes} MB (sherpa-onnx y el modelo Parakeet de NVIDIA, desde GitHub).\n\nDespués funciona sin Internet, es gratis y tu voz no sale de este PC."
+        });
+        dialog.PrimaryButtonText = "Descargar";
+        dialog.CloseButtonText = "Ahora no";
+        dialog.DefaultButton = ContentDialogButton.Primary;
+        if (await ShowDialogAsync(dialog) != ContentDialogResult.Primary) return false;
+        DictationBar.Visibility = Visibility.Visible;
+        DictationLevel.Value = 0;
+        DictationText.Text = "Descargando el dictado…";
+        try
+        {
+            var progress = new Progress<int>(percent => { DictationLevel.Value = percent; DictationText.Text = percent < 99 ? $"Descargando el dictado… {percent} %" : "Preparando el dictado…"; });
+            await Task.Run(() => Services.LocalSpeech.InstallAsync(pack, progress));
+            return true;
+        }
+        catch (Exception error) { Notify($"No se pudo descargar el dictado ({error.Message}). Pulsa el micrófono para reintentarlo.", true); return false; }
+        finally { DictationBar.Visibility = Visibility.Collapsed; }
     }
 
     private Views.Dictation CreateDictation()
     {
         var dictation = new Views.Dictation();
-        dictation.Partial += text => DispatcherQueue.TryEnqueue(() => DictationText.Text = "Escuchando… " + text);
+        dictation.Level += (level, speaking) => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!dictation.IsListening) return;
+            DictationLevel.Value = level * 100;
+            DictationText.Text = speaking ? "Te oigo… se escribe al hacer una pausa." : "Escuchando… habla y lo escribo en el mensaje.";
+        });
         dictation.Final += text => DispatcherQueue.TryEnqueue(() =>
         {
             // Cada frase reconocida se añade al mensaje (con espacio y mayúscula inicial si empieza el texto).
@@ -427,11 +461,10 @@ public sealed partial class MainPage
             if (current.Length == 0 && sentence.Length > 0) sentence = char.ToUpper(sentence[0]) + sentence[1..];
             ViewModel.PromptText = current.Length == 0 || current.EndsWith(' ') || current.EndsWith('\n') ? current + sentence : current + " " + sentence;
             PromptBox.SelectionStart = PromptBox.Text.Length;
-            DictationText.Text = "Escuchando… habla y lo escribo en el mensaje.";
         });
         dictation.Stopped += reason => DispatcherQueue.TryEnqueue(() =>
         {
-            SetDictating(false);
+            if (!dictation.IsListening) SetDictating(false);   // puede haberse vuelto a pulsar mientras escribía lo último
             if (reason is not null) Notify(reason, true);
         });
         return dictation;
@@ -439,7 +472,9 @@ public sealed partial class MainPage
 
     private void SetDictating(bool on)
     {
+        Views.SpeechReader.Muted = on;
         DictationBar.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        DictationLevel.Value = 0;
         DictationText.Text = "Escuchando… habla y lo escribo en el mensaje.";
         MicIcon.Foreground = NexoraAI.Themes.ThemePalette.Brush(on ? "SolOnAccent" : "SolText");
         MicButton.Background = on ? NexoraAI.Themes.ThemePalette.Brush("SolRed") : new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent);

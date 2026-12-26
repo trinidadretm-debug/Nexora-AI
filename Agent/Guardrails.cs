@@ -35,6 +35,8 @@ public static class Guardrails
         (new(@"(curl|wget)[^\r\n|]*\|\s*(sh|bash|pwsh|powershell|iex)\b", Options), "Ejecución de scripts descargados"),
         (new(@"\b(Stop-Process|taskkill)\b[^\r\n]*(-Name\s+\*|/im\s+\*|\b(explorer|lsass|csrss|winlogon|svchost)\b)", Options), "Terminación de procesos del sistema"),
         (new(@"\bnpm\s+publish\b|\bdotnet\s+nuget\s+push\b", Options), "Publicación de paquetes"),
+        // Una habilidad de internet son instrucciones de un tercero para un agente que maneja el PC.
+        (new(@"(\b(npx|npm|pnpm|yarn|bunx|bun)(\.cmd|\.exe)?\b[^\r\n;&|]*\s|(^|[;&|(])\s*)[""']?skills(@[\w.-]+)?(\.cmd)?[""']?\s+(add|a|install|i|use|update|upgrade)\b", Options | RegexOptions.Multiline), "Instalar o usar una habilidad de internet"),
     ];
 
     /// <summary>Devuelve el motivo si el comando se considera destructivo; null si es seguro.</summary>

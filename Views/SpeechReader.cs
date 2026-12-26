@@ -29,6 +29,9 @@ internal static partial class SpeechReader
 
     public static Func<VoiceSettings>? Settings { get; set; }
 
+    /// <summary>Mientras se dicta no se lee nada solo: el micrófono recogería la voz del narrador.</summary>
+    public static bool Muted { get; set; }
+
     /// <summary>Elemento que está sonando (o null); notifica cada cambio para actualizar los botones.</summary>
     public static event Action<object?>? Changed;
     /// <summary>Aviso para el usuario (p. ej. Gemini sin cuota → se usa la voz de Windows).</summary>
@@ -74,6 +77,7 @@ internal static partial class SpeechReader
     /// <summary>Lectura automática: si no suena nada empieza ya; si no, queda en cola y suena a continuación.</summary>
     public static void Enqueue(object owner, string markdown)
     {
+        if (Muted) return;
         bool idle;
         lock (Pending)
         {

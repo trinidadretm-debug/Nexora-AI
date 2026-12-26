@@ -1,95 +1,119 @@
-using Windows.Media.SpeechRecognition;
+using System.Threading.Channels;
+using NexoraAI.Services;
 
 namespace NexoraAI.Views;
 
 /// <summary>
-/// Dictado por micrófono con el reconocimiento de voz de Windows (modo dictado continuo, idioma del sistema).
-/// Las frases reconocidas se entregan con <see cref="Final"/>; lo que se va oyendo, con <see cref="Partial"/>.
+/// Dictado por micrófono: graba, separa por frases y las transcribe en el propio equipo. Antes usaba el dictado de Windows, que en algunos
+/// PC se queda en «escuchando» sin llegar a abrir el micrófono. Los avisos llegan desde otros hilos.
 /// </summary>
-internal sealed class Dictation : IDisposable
+internal sealed class Dictation
 {
-    private SpeechRecognizer? _recognizer;
-    private bool _stopping, _heard;
+    private static readonly TimeSpan SilenceLimit = TimeSpan.FromSeconds(45), KeepLoaded = TimeSpan.FromMinutes(3);
+    private readonly SemaphoreSlim _engineGate = new(1, 1);
+    private readonly Lock _sync = new();
+    private SpeechToText? _engine;
+    private Microphone? _microphone;
+    private Channel<float[]>? _phrases;
+    private PhraseSplitter _splitter = new();
+    private int _session;
+    private long _lastVoice;
+    private float _loudest;
+    private string? _reason;
 
     public bool IsListening { get; private set; }
 
-    /// <summary>Texto provisional mientras se habla.</summary>
-    public event Action<string>? Partial;
-    /// <summary>Frase reconocida y confirmada.</summary>
+    /// <summary>Volumen (0 a 1) y si se está oyendo voz, unas diez veces por segundo.</summary>
+    public event Action<double, bool>? Level;
+    /// <summary>Frase transcrita.</summary>
     public event Action<string>? Final;
-    /// <summary>La escucha terminó (por silencio, error o porque se detuvo); el texto es el motivo si hubo error.</summary>
+    /// <summary>Terminó y ya está todo escrito; el texto es el motivo si hubo un problema.</summary>
     public event Action<string?>? Stopped;
+
+    public static bool IsInstalled => LocalSpeech.IsInstalled(LocalSpeech.Dictation);
 
     /// <summary>Empieza a escuchar. Devuelve null si va bien o un mensaje explicando por qué no se puede.</summary>
     public async Task<string?> StartAsync()
     {
         if (IsListening) return null;
+        IsListening = true;
+        var session = ++_session;
+        var phrases = Channel.CreateUnbounded<float[]>();
+        lock (_sync) { _phrases = phrases; _splitter = new PhraseSplitter(); _lastVoice = Environment.TickCount64; _loudest = 0; }
         try
         {
-            _recognizer?.Dispose();
-            _recognizer = new SpeechRecognizer(SpeechRecognizer.SystemSpeechLanguage);
-            _recognizer.Constraints.Add(new SpeechRecognitionTopicConstraint(SpeechRecognitionScenario.Dictation, "dictado"));
-            var compiled = await _recognizer.CompileConstraintsAsync();
-            if (compiled.Status != SpeechRecognitionResultStatus.Success)
-                return compiled.Status == SpeechRecognitionResultStatus.TopicLanguageNotSupported
-                    ? "El idioma de voz de Windows no admite dictado. Instala el paquete de voz en Configuración → Hora e idioma → Voz."
-                    : $"No se pudo preparar el dictado ({compiled.Status}).";
+            var microphone = await Task.Run(() => new Microphone(samples => Hear(session, samples), reason => End(session, reason)));
+            bool stopped;
+            lock (_sync) { stopped = !IsListening; if (!stopped) _microphone = microphone; }
+            if (stopped) await Task.Run(microphone.Dispose);   // se pulsó parar mientras se abría
+        }
+        catch (Exception error) { IsListening = false; return error.Message; }
+        // El modelo se carga mientras el usuario empieza a hablar.
+        _ = Task.Run(() => TranscribeAsync(session, phrases.Reader));
+        return null;
+    }
 
-            // Pausas largas permitidas: se para solo tras 45 s de silencio o al pulsar el micrófono.
-            _recognizer.ContinuousRecognitionSession.AutoStopSilenceTimeout = TimeSpan.FromSeconds(45);
-            _recognizer.Timeouts.EndSilenceTimeout = TimeSpan.FromSeconds(1.2);
-            _recognizer.HypothesisGenerated += (_, args) => { _heard = true; Partial?.Invoke(args.Hypothesis.Text); };
-            _recognizer.ContinuousRecognitionSession.ResultGenerated += (_, args) =>
-            {
-                if (args.Result.Status == SpeechRecognitionResultStatus.Success && !string.IsNullOrWhiteSpace(args.Result.Text))
-                    Final?.Invoke(args.Result.Text);
-            };
-            _recognizer.ContinuousRecognitionSession.Completed += (_, args) =>
-            {
-                IsListening = false;
-                // Antes se cerraba en silencio aunque no se hubiera oído nada: parecía que el botón no hacía nada.
-                Stopped?.Invoke(_stopping || args.Status == SpeechRecognitionResultStatus.Success || _heard && args.Status == SpeechRecognitionResultStatus.TimeoutExceeded
-                    ? null : Explain(args.Status));
-            };
-            // Antes de empezar: si Windows corta la escucha al instante, «Completed» llega primero y no debe quedar como activa.
-            _stopping = _heard = false;
-            IsListening = true;
-            try { await _recognizer.ContinuousRecognitionSession.StartAsync(); }
-            catch { IsListening = false; throw; }
-            return null;
-        }
-        catch (Exception error) when ((uint)error.HResult == 0x80045509)
+    /// <summary>Deja de escuchar; lo último que se dijo se transcribe antes de avisar con <see cref="Stopped"/>.</summary>
+    public void Stop() => End(_session, null);
+
+    private void Hear(int session, float[] samples)
+    {
+        if (session != _session || !IsListening) return;
+        bool speaking;
+        float level;
+        long silence;
+        lock (_sync)
         {
-            return "Windows tiene desactivado el «Reconocimiento de voz en línea», necesario para dictar. Actívalo en Configuración → Privacidad y seguridad → Voz.";
+            foreach (var phrase in _splitter.Add(samples)) _phrases?.Writer.TryWrite(phrase);
+            (speaking, level) = (_splitter.Speaking, _splitter.Level);
+            _loudest = Math.Max(_loudest, level);
+            if (speaking) _lastVoice = Environment.TickCount64;
+            silence = Environment.TickCount64 - _lastVoice;
         }
-        catch (UnauthorizedAccessException)
+        Level?.Invoke(Math.Clamp(Math.Sqrt(level) * 1.6, 0, 1), speaking);
+        if (_loudest < 0.0005f && silence > 6_000)
+            End(session, "El micrófono está abierto, pero no llega ningún sonido. Mira si está silenciado o si Windows usa otro (Configuración → Sistema → Sonido → Entrada), y que las aplicaciones de escritorio tengan permiso (Privacidad y seguridad → Micrófono).");
+        else if (silence > SilenceLimit.TotalMilliseconds) End(session, null);
+    }
+
+    private void End(int session, string? reason)
+    {
+        Microphone? microphone;
+        lock (_sync)
         {
-            return "Windows no permite que Nexora use el micrófono. Actívalo en Configuración → Privacidad y seguridad → Micrófono (permitir a las aplicaciones de escritorio).";
+            if (session != _session || !IsListening) return;
+            IsListening = false;
+            _reason = reason;
+            if (_splitter.Finish() is { } last) _phrases?.Writer.TryWrite(last);
+            _phrases?.Writer.TryComplete();
+            (microphone, _microphone) = (_microphone, null);
+        }
+        // Puede llamarse desde el hilo del micrófono, que no debe esperarse a sí mismo.
+        if (microphone is not null) _ = Task.Run(microphone.Dispose);
+    }
+
+    private async Task TranscribeAsync(int session, ChannelReader<float[]> phrases)
+    {
+        string? problem = null;
+        await _engineGate.WaitAsync();
+        try
+        {
+            _engine ??= new SpeechToText(LocalSpeech.FolderOf(LocalSpeech.Dictation));
+            await foreach (var phrase in phrases.ReadAllAsync())
+                if (_engine.Transcribe(phrase) is { Length: > 0 } text) Final?.Invoke(text);
         }
         catch (Exception error)
         {
-            return "No se pudo iniciar el dictado: " + error.Message;
+            problem = "No se pudo transcribir: " + error.Message;
+            End(session, problem);
         }
+        finally { _engineGate.Release(); }
+        Stopped?.Invoke(problem ?? _reason);
+        // El modelo ocupa memoria: se suelta si no se vuelve a dictar pronto.
+        await Task.Delay(KeepLoaded);
+        if (session != _session) return;
+        await _engineGate.WaitAsync();
+        try { if (session == _session) { _engine?.Dispose(); _engine = null; } }
+        finally { _engineGate.Release(); }
     }
-
-    public async Task StopAsync()
-    {
-        if (!IsListening || _recognizer is null) return;
-        _stopping = true;
-        try { await _recognizer.ContinuousRecognitionSession.StopAsync(); }
-        catch { }
-        IsListening = false;
-    }
-
-    private static string Explain(SpeechRecognitionResultStatus status) => status switch
-    {
-        SpeechRecognitionResultStatus.AudioQualityFailure => "El audio del micrófono no se entiende bien (ruido o volumen bajo).",
-        SpeechRecognitionResultStatus.MicrophoneUnavailable => "No hay micrófono disponible o lo está usando otra aplicación.",
-        SpeechRecognitionResultStatus.TimeoutExceeded => "No he oído nada. Revisa en Windows que el micrófono elegido sea el correcto (Configuración → Sistema → Sonido → Entrada).",
-        SpeechRecognitionResultStatus.UserCanceled => "Windows canceló la escucha. Puede que otra aplicación esté usando el micrófono o el dictado.",
-        SpeechRecognitionResultStatus.NetworkFailure => "El dictado necesita conexión a Internet (reconocimiento en línea de Windows).",
-        _ => $"El dictado se detuvo ({status})."
-    };
-
-    public void Dispose() => _recognizer?.Dispose();
 }

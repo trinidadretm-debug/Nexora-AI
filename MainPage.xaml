@@ -731,10 +731,12 @@
                     <Grid x:Name="DictationBar" ColumnSpacing="8" Visibility="Collapsed">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
                         <Ellipse Width="8" Height="8" Fill="{StaticResource SolRed}" VerticalAlignment="Center" />
-                        <TextBlock x:Name="DictationText" Grid.Column="1" Text="Escuchando… habla y lo escribo en el mensaje." Style="{StaticResource MonoText}" FontSize="11.5"
+                        <ProgressBar x:Name="DictationLevel" Grid.Column="1" Width="110" Maximum="100" VerticalAlignment="Center" AutomationProperties.Name="Volumen del micrófono" />
+                        <TextBlock x:Name="DictationText" Grid.Column="2" Text="Escuchando… habla y lo escribo en el mensaje." Style="{StaticResource MonoText}" FontSize="11.5"
                                    Foreground="{ThemeResource SolTextMuted}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                     </Grid>
                     <ItemsControl ItemsSource="{x:Bind ViewModel.Attachments}" Visibility="{x:Bind views:Ui.VisibleIfAny(ViewModel.Attachments.Count), Mode=OneWay}">

@@ -45,10 +45,21 @@ public static class LocalSpeech
         }
     ];
 
+    /// <summary>Lo que necesita el dictado (<see cref="SpeechToText"/>): no es una voz, pero se descarga y comprueba igual.</summary>
+    public static Voice Dictation { get; } = new("dictado", "Dictado en tu PC (Parakeet)", "dictado")
+    {
+        Items =
+        [
+            new(Sherpa + "v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MD-MinSizeRel.tar.bz2", 24_963_185, "c4c9189610fdde0eea60420412f2e7563f1c6a55a85d2a644832fca23477f467", "motor"),
+            new(Sherpa + "asr-models/silero_vad.onnx", 643_854, "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6", "silero_vad.onnx"),
+            new(Sherpa + "asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2", 488_140_948, "45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d", "modelo")
+        ]
+    };
+
     private static readonly SemaphoreSlim Installing = new(1, 1);
 
     public static string Root => Path.Combine(AppStateStore.DataDirectory, "voces");
-    private static string FolderOf(Voice voice) => Path.Combine(Root, voice.Folder);
+    internal static string FolderOf(Voice voice) => Path.Combine(Root, voice.Folder);
 
     /// <summary>La voz elegida o, si el nombre no existe, la de mujer.</summary>
     public static Voice Find(string? name) => Voices.FirstOrDefault(voice => voice.Name == name) ?? Voices[0];
@@ -110,6 +121,7 @@ public static class LocalSpeech
                 foreach (var extra in Directory.EnumerateFiles(content, "*.exe").Where(file => Path.GetFileName(file) != "sherpa-onnx-offline-tts.exe").ToList()) File.Delete(extra);
                 AcceptUtf8(Path.Combine(content, "sherpa-onnx-offline-tts.exe"));
             }
+            if (Path.GetFileName(target) == "motor") content = Path.Combine(content, "lib");
             Directory.Move(content, target);
         }
         finally { try { Directory.Delete(staging, true); } catch (IOException) { } }
