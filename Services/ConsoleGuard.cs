@@ -50,6 +50,9 @@ internal sealed class ConsoleGuard
         return guard;
     }
 
+    /// <summary>Archivos que el último comando cambió o quitó (sin contar los que se restauraron).</summary>
+    public IReadOnlyList<string> Touched { get; private set; } = [];
+
     /// <summary>Aviso para el modelo, o null si el comando no tocó archivos de texto que ya existían.</summary>
     public (string? Notice, bool Emptied) Review()
     {
@@ -74,6 +77,7 @@ internal sealed class ConsoleGuard
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         }
+        Touched = [.. changed, .. deleted];
         var text = new StringBuilder();
         if (emptied.Count > 0)
             text.AppendLine($"[Nexora] ATENCIÓN: el comando dejó vacíos {emptied.Count} archivos ({List(emptied)}). Nexora ya les devolvió su contenido anterior: NO los vuelvas a crear. " +

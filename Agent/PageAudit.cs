@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace NexoraAI.Agent;
 
 /// <summary>
-/// Mira una página local como la vería una persona, en tamaño de escritorio y de móvil: la recorre entera y busca fallos que no
+/// Mira una página local como la vería una persona, en tamaño de escritorio y de móvil, con sus dos temas y el menú abierto: la recorre entera y busca fallos que no
 /// dan ningún error (texto invisible, menú sin estilos, pie vacío, imágenes o enlaces rotos, texto cortado, poco contraste).
 /// Un modelo local rara vez los descubre leyendo el código.
 /// </summary>
@@ -138,11 +138,16 @@ internal static class PageAudit
             return `. Texto ${hex(w.getComputedStyle(e).color)}, lo pone ${first.text}${hit.from === e ? '' : ' en ' + name(hit.from)}${second && hit.from === e ? `, que gana a ${second.text}` : ''}${holder ? `; el fondo es de ${name(holder)}` : ''}`;
           };
 
-          async function look(width, height, size) {
+          const visible = (w, e) => { const s = w.getComputedStyle(e), b = e.getBoundingClientRect(); if (s.display === 'none' || s.visibility !== 'visible' || b.width < 2 || b.height < 2 || b.right <= 0 || b.left >= w.innerWidth || b.bottom <= 0 || b.top >= w.innerHeight) return false; for (let p = e; p; p = p.parentElement) if (+w.getComputedStyle(p).opacity < .05) return false; return true; };
+
+          // Los tres tamaños se revisan a la vez, uno al lado de otro: de uno en uno se tardaba el triple.
+          const sizes = [[1280, 800, 'escritorio'], [1024, 768, 'ventana mediana'], [390, 800, 'móvil']];
+          const scale = Math.min(innerWidth / sizes.reduce((sum, [width]) => sum + width, 0), innerHeight / 800, 1);
+
+          async function look(width, height, size, left) {
             const frame = document.createElement('iframe');
-            const scale = Math.min(innerWidth / width, innerHeight / height, 1);
             // Tiene que verse en pantalla: fuera de ella no se disparan las animaciones de entrada.
-            frame.style.cssText = `position:fixed!important;left:0;top:0;width:${width}px;height:${height}px;max-width:none;max-height:none;border:0;z-index:2147483647;background:#fff;transform-origin:0 0;transform:scale(${scale})`;
+            frame.style.cssText = `position:fixed!important;left:${left * scale}px;top:0;width:${width}px;height:${height}px;max-width:none;max-height:none;border:0;z-index:2147483647;background:#fff;transform-origin:0 0;transform:scale(${scale})`;
             const loaded = new Promise(r => frame.onload = r);
             frame.src = address; document.documentElement.append(frame);
             try {
@@ -157,9 +162,107 @@ internal static class PageAudit
               let frames = 0; const tick = () => { frames++; w.requestAnimationFrame(tick); }; tick(); await wait(200);
               if (frames < 3) painted = false;
               await inspect(w, d, size, frames > 2);
-              if (size === 'escritorio') { await links(w, d); await classes(w, d); }
+              if (size === 'escritorio') { await links(w, d); await classes(w, d); await slides(w, d); }
+              // El otro tema de la web y el menú abierto: ahí se escondían textos ilegibles que nadie había mirado.
+              const swap = otherTheme(d), menu = size === 'móvil' ? await openMenu(w, d, size) : null;
+              if (menu) read(w, d, `${size}, menú abierto`, menu);
+              if (swap) {
+                // Sin transiciones: a mitad de una, el texto ya tiene el color nuevo y el fondo todavía no.
+                const still = d.createElement('style'); still.textContent = '*,*::before,*::after{transition:none!important}'; d.head.append(still);
+                swap.apply(); await wait(400);
+                read(w, d, `${size}, tema ${swap.name}`, null);
+                if (menu) read(w, d, `${size}, menú abierto, tema ${swap.name}`, menu);
+                swap.undo(); still.remove();
+              }
               return true;
             } finally { frame.remove(); }
+          }
+
+          // Contraste de un texto con el fondo que tiene detrás; null si se lee bien o no se puede saber.
+          function faint(style, chain, e, d) {
+            const s = style(e), ink = rgba(s.color);
+            if (!ink || ink[3] <= .5 || chain.reduce((o, p) => o * +style(p).opacity, 1) <= .6 || /text/.test(s.webkitBackgroundClip || '') || s.webkitTextFillColor !== s.color) return null;
+            let back = null, blend = null, holder = null;
+            for (const p of chain.concat(d.documentElement)) {
+              const ps = style(p); if (ps.backgroundImage !== 'none') {
+                // En un degradado opaco se compara con todos sus colores.
+                const stops = /^linear-gradient/.test(ps.backgroundImage) && !/url\(|rgba\(/.test(ps.backgroundImage) ? (ps.backgroundImage.match(/rgb\([^)]+\)/g) || []).map(rgba) : [];
+                if (stops.length) { blend = stops; holder = p; } break;
+              }
+              const c = rgba(ps.backgroundColor); if (c && c[3] > .95) { back = c; holder = p; break; }
+              if (c && c[3] > .05 || /absolute|fixed|sticky/.test(ps.position)) { back = null; break; }
+              if (p === d.documentElement) back = [255, 255, 255, 1];
+            }
+            const against = blend || (back ? [back] : []); if (!against.length) return null;
+            const a = light(ink), r = Math.max(...against.map(c => { const z = light(c); return (Math.max(a, z) + .05) / (Math.min(a, z) + .05); }));
+            return r < 2 ? [e, r, holder] : null;
+          }
+          const sayFaint = (w, d, size, list) => { for (const [e, r, holder] of list.slice(0, 6)) add(`Texto casi ilegible en ${name(e)}: «${short(e.textContent)}» (contraste ${r.toFixed(1)}; mínimo 4,5)${cause(w, d, e, holder)}`, size); };
+          const ownText = e => [...e.childNodes].some(n => n.nodeType === 3 && n.data.trim().length > 1);
+          const upTo = (e, d) => { const list = []; for (let p = e; p && p !== d.documentElement; p = p.parentElement) list.push(p); return list; };
+
+          // Solo la legibilidad: de toda la página o de los enlaces de un menú recién abierto.
+          function read(w, d, size, only) {
+            const css = new Map(), style = e => css.get(e) || (css.set(e, w.getComputedStyle(e)), css.get(e));
+            const all = only ? only.flatMap(e => [e, ...e.querySelectorAll('*')]) : [...d.body.querySelectorAll('*')];
+            const list = [];
+            for (const e of all.filter(e => ownText(e) && !/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|OPTION|TITLE)$/.test(e.tagName) && !e.closest('svg,[aria-hidden=true],[hidden]')).slice(0, 3000)) {
+              const s = style(e), b = e.getBoundingClientRect(); if (s.display === 'none' || s.visibility !== 'visible' || b.width < 2 || b.height < 2) continue;
+              const chain = upTo(e, d);
+              if (!only && chain.some(p => style(p).pointerEvents === 'none' || /slide|carousel-item|tab-pane|modal|dropdown|submenu|tooltip|toast|sr-only|visually-hidden|skip/i.test(typeof p.className === 'string' ? p.className : ''))) continue;
+              const hit = faint(style, chain, e, d); if (hit) list.push(hit);
+            }
+            sayFaint(w, d, size, list);
+          }
+
+          // Webs con tema claro y oscuro: el atributo o la clase que usa su CSS para cambiarlo.
+          function otherTheme(d) {
+            let css = ''; const walk = rules => { for (const r of rules) { if (r.selectorText) css += r.selectorText + '\n'; if (r.styleSheet) { try { walk(r.styleSheet.cssRules); } catch { } } else if (r.cssRules && r.cssRules.length) walk(r.cssRules); } };
+            for (const sheet of d.styleSheets) { try { walk(sheet.cssRules); } catch { } }
+            const label = v => v === 'light' ? 'claro' : 'oscuro', roots = [d.documentElement, d.body];
+            for (const attr of ['data-theme', 'data-bs-theme', 'data-color-scheme', 'data-mode']) {
+              const known = new Set([...css.matchAll(new RegExp(`\\[${attr}=["']?(light|dark)["']?\\]`, 'g'))].map(m => m[1])); if (!known.size) continue;
+              const root = roots.find(e => e.hasAttribute(attr)) || roots[0], before = root.getAttribute(attr);
+              const next = before === 'dark' ? 'light' : before === 'light' ? 'dark' : [...known][0];
+              return { name: label(next), apply: () => root.setAttribute(attr, next), undo: () => before === null ? root.removeAttribute(attr) : root.setAttribute(attr, before) };
+            }
+            const found = /(?:^|[\s,])(html|body|:root)?\.((dark|light)(?:-mode|-theme)?)(?=[\s,.:]|$)/m.exec(css); if (!found) return null;
+            const [, , cls, kind] = found, has = roots.filter(e => e.classList.contains(cls)), targets = has.length ? has : found[1] === 'body' ? [d.body] : found[1] ? [d.documentElement] : roots;
+            const flip = () => targets.forEach(e => e.classList.toggle(cls));
+            return { name: label(has.length ? (kind === 'dark' ? 'light' : 'dark') : kind), apply: flip, undo: flip };
+          }
+
+          // Pulsa el botón del menú como en un móvil y devuelve los enlaces que aparecen.
+          async function openMenu(w, d, size) {
+            w.scrollTo({ top: 0, behavior: 'instant' });
+            const looks = e => /burger|hamburg|menu-?(toggle|btn|button|icon)|nav(bar)?-?toggle|toggle-?(menu|nav)|(^|\s)(menú|menu)(\s|$)/i.test(`${e.id} ${typeof e.className === 'string' ? e.className : ''} ${e.getAttribute('aria-label') || ''} ${e.textContent.trim().slice(0, 20)}`);
+            const button = [...d.querySelectorAll('button,[role=button]')].find(e => visible(w, e) && !e.closest('form') && !(e.tagName === 'A' && !/^#?$/.test(e.getAttribute('href') || '')) && looks(e)); if (!button) return null;
+            const items = [...d.querySelectorAll('a[href],nav button')], before = new Set(items.filter(e => visible(w, e)));
+            button.click(); await wait(700);
+            const shown = items.filter(e => !before.has(e) && visible(w, e));
+            if (!shown.length) {
+              if ([...d.querySelectorAll('nav a[href]')].filter(e => !visible(w, e)).length > 1 && ![...before].some(e => e.closest('nav') && !visible(w, e))) add(`El botón del menú (${name(button)}) no muestra ningún enlace al pulsarlo.`, size);
+              return null;
+            }
+            // Sin fondo propio, el texto del menú se mezcla con la página que tiene debajo.
+            const links = shown.filter(e => e.tagName === 'A'), solid = p => { const s = w.getComputedStyle(p), c = rgba(s.backgroundColor); return s.backgroundImage !== 'none' || c && c[3] > .5 || (s.backdropFilter || 'none') !== 'none'; };
+            const bare = links.filter(e => { const b = e.getBoundingClientRect(), x = b.left + b.width / 2, y = b.top + b.height / 2; let floats = false; for (let p = e; p && p !== d.body && p !== d.documentElement; p = p.parentElement) { const r = p.getBoundingClientRect(); if (solid(p) && r.left <= x && r.right >= x && r.top <= y && r.bottom >= y) return false; floats = floats || /absolute|fixed/.test(w.getComputedStyle(p).position); } return floats; });
+            if (bare.length > 1 && bare.length > links.length / 2) add(`El menú abierto no tiene fondo: sus enlaces («${short(bare.map(e => e.textContent).join(' · '))}») se mezclan con la página de debajo.`, size);
+            return shown;
+          }
+
+          // Diapositivas que son la misma imagen, aunque el archivo tenga otro nombre: el carrusel parece parado.
+          async function slides(w, d) {
+            const picture = e => { const m = /url\(["']?([^"')]+)/.exec(w.getComputedStyle(e).backgroundImage); if (m) return m[1]; const img = e.querySelector('img'); return img ? img.currentSrc || img.src : ''; };
+            const print = async u => { try { const r = await Promise.race([fetch(u), wait(4000)]); if (!r || !r.ok) return u; const data = new Uint8Array(await r.arrayBuffer()); let h = 5381; for (const b of data) h = (h * 33 ^ b) >>> 0; return data.length + ':' + h; } catch { return u; } };
+            const groups = new Map(); for (const e of d.querySelectorAll('[class*="slide"],.carousel-item')) if (e.parentElement && /(^|[\s_-])(slide|carousel-item)(\s|$)/.test(typeof e.className === 'string' ? e.className : '')) (groups.get(e.parentElement) || groups.set(e.parentElement, []).get(e.parentElement)).push(e);
+            for (const [box, all] of [...groups].slice(0, 6)) {
+              const list = all.filter(e => !/clone|duplicate/i.test(e.className)).slice(0, 12), urls = list.map(picture);
+              if (list.length < 2 || urls.some(u => !u || new URL(u, w.location.href).origin !== w.location.origin && !u.startsWith('data:'))) continue;
+              if (new Set(list.map(e => e.textContent.replace(/\s+/g, ' ').trim())).size > 1) continue;
+              const prints = await Promise.all(urls.map(print)), repeated = prints.length - new Set(prints).size;
+              if (repeated) add(`El carrusel ${name(box)} repite imagen: ${repeated + 1} de sus ${list.length} diapositivas son iguales (${[...new Set(urls)].slice(0, 4).map(u => u.startsWith('data:') ? 'imagen incrustada' : decodeURI(u.split('/').pop())).join(', ')}).`, 'todas');
+            }
           }
 
           async function inspect(w, d, size, painting) {
@@ -177,22 +280,7 @@ internal static class PageAudit
               if (chain.some(p => style(p).pointerEvents === 'none' || style(p).position === 'fixed' && +style(p).opacity < .05 || /slide|carousel-item|tab-pane|modal|dropdown|submenu|tooltip|toast|sr-only|visually-hidden|skip/i.test(typeof p.className === 'string' ? p.className : ''))) continue;
               const opacity = chain.reduce((o, p) => o * +style(p).opacity, 1);
               if (opacity < .05) { if (painting) invisible.push([e, chain.find(p => +style(p).opacity < .05) || e]); continue; }
-              const ink = rgba(s.color);
-              if (ink && ink[3] > .5 && opacity > .6 && !/text/.test(s.webkitBackgroundClip || '') && s.webkitTextFillColor === s.color) {
-                let back = null, blend = null, holder = null;
-                for (const p of chain.concat(d.documentElement)) {
-                  const ps = style(p); if (ps.backgroundImage !== 'none') {
-                    // En un degradado opaco se compara con todos sus colores.
-                    const stops = /^linear-gradient/.test(ps.backgroundImage) && !/url\(|rgba\(/.test(ps.backgroundImage) ? (ps.backgroundImage.match(/rgb\([^)]+\)/g) || []).map(rgba) : [];
-                    if (stops.length) { blend = stops; holder = p; } break;
-                  }
-                  const c = rgba(ps.backgroundColor); if (c && c[3] > .95) { back = c; holder = p; break; }
-                  if (c && c[3] > .05 || /absolute|fixed|sticky/.test(ps.position)) { back = null; break; }
-                  if (p === d.documentElement) back = [255, 255, 255, 1];
-                }
-                const against = blend || (back ? [back] : []);
-                if (against.length) { const a = light(ink), r = Math.max(...against.map(c => { const z = light(c); return (Math.max(a, z) + .05) / (Math.min(a, z) + .05); })); if (r < 2) pale.push([e, r, holder]); }
-              }
+              const hit = faint(style, chain, e, d); if (hit) pale.push(hit);
               if (b.right > wide + 6 && b.left < wide && !chain.some(p => /auto|scroll|hidden|clip/.test(style(p).overflowX) && p !== d.body)) cut.push(e);
             }
             const groups = new Map();
@@ -212,7 +300,7 @@ internal static class PageAudit
               add(`Texto invisible (opacity 0) dentro de ${name(root)}: «${short(list.map(e => e.textContent).join(' · '))}». Suele faltar el script o la clase que lo muestra.`, size);
             }
             w.scrollTo({ top: 0, behavior: 'instant' }); await wait(60);
-            for (const [e, r, holder] of pale.slice(0, 6)) add(`Texto casi ilegible en ${name(e)}: «${short(e.textContent)}» (contraste ${r.toFixed(1)}; mínimo 4,5)${cause(w, d, e, holder)}`, size);
+            sayFaint(w, d, size, pale);
             if (page(d).scrollWidth > wide + 6) {
               // El que más sobresale, sin contar lo que un contenedor ya recorta. Se nombra el elemento y dónde está.
               let far = null, edge = wide + 6;
@@ -288,8 +376,11 @@ internal static class PageAudit
 
           (async () => {
             try {
-              const ok = await look(1280, 800, 'escritorio') && await look(1024, 768, 'ventana mediana') && await look(390, 800, 'móvil');
-              store[id] = ok ? { title, painted, pages: [...pages], problems: [...problems].slice(0, 25).map(([t, s]) => s.size === 3 || s.has('todas') ? t : `${t} (${[...s].join(' y ')})`) } : { failed: true };
+              let left = 0; const looks = sizes.map(([width, height, size]) => { const at = left; left += width; return look(width, height, size, at); });
+              const ok = (await Promise.all(looks)).every(Boolean);
+              // Se nombra dónde pasa, sin repetir los demás casos cuando ya falla a la vista en todos los tamaños.
+              const where = s => { const plain = sizes.map(z => z[2]).filter(z => s.has(z)); if (s.has('todas') || plain.length === 3) return ''; const theme = /, (tema \S+)$/, others = [...s].filter(z => !plain.includes(z)); const themed = others.filter(z => sizes.some(k => z.startsWith(k[2] + ', tema '))); if (!plain.length && themed.length === 3) return ` (${theme.exec(themed[0])[1]})`; return ` (${(plain.length ? plain : others).join(' y ')})`; };
+              store[id] = ok ? { title, painted, pages: [...pages], problems: [...problems].slice(0, 25).map(([t, s]) => t + where(s)) } : { failed: true };
             } catch (e) { store[id] = { failed: String(e) }; }
           })();
           return 'started';

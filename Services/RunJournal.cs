@@ -177,5 +177,29 @@ internal sealed class RunJournal(string directory)
         command.Parameters.AddWithValue("$task", taskId);
         command.ExecuteNonQuery();
         transaction.Commit();
+        command.Transaction = null;
+        Compact(connection);
+    }
+
+    /// <summary>
+    /// SQLite no reduce el archivo al borrar: quedaban decenas de MB vacíos con restos de conversaciones ya eliminadas. Se rehace
+    /// cuando más de la mitad está libre. Si otra conexión la está usando, se deja para la próxima vez.
+    /// </summary>
+    internal static void Compact(SqliteConnection connection)
+    {
+        long Number(string sql)
+        {
+            using var query = connection.CreateCommand();
+            query.CommandText = sql;
+            return Convert.ToInt64(query.ExecuteScalar() ?? 0L);
+        }
+        try
+        {
+            if (Number("PRAGMA freelist_count") * 2 < Number("PRAGMA page_count") || Number("PRAGMA freelist_count") < 64) return;
+            using var command = connection.CreateCommand();
+            command.CommandText = "VACUUM; PRAGMA wal_checkpoint(TRUNCATE);";
+            command.ExecuteNonQuery();
+        }
+        catch (SqliteException) { }
     }
 }

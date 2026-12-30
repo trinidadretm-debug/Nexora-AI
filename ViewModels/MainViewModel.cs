@@ -23,6 +23,8 @@ public interface IUiServices
     void ApplyTheme(string theme);
     void ShowInspectorTab(int index);
     void Notify(string message, bool isError = false);
+    /// <summary>Aviso de Windows, solo si la ventana no está delante.</summary>
+    void NotifyAway(string title, string message);
 }
 
 public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
@@ -192,6 +194,39 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _ = RefreshAgesLoopAsync(_lifetime.Token);
         RestoreQueue();
         _ = ResumeInterruptedAsync();
+        _ = UpdateLoopAsync(_lifetime.Token);
+    }
+
+    /// <summary>Versión más nueva publicada en GitHub; null si esta es la última.</summary>
+    [ObservableProperty] private AppUpdate? _update;
+    public bool HasUpdate => Update is not null;
+    public string UpdateText => Update is { } update ? $"Descargar la versión {update.Version}" : string.Empty;
+    partial void OnUpdateChanged(AppUpdate? value)
+    {
+        OnPropertyChanged(nameof(HasUpdate));
+        OnPropertyChanged(nameof(UpdateText));
+    }
+
+    private async Task UpdateLoopAsync(CancellationToken token)
+    {
+        try
+        {
+            while (true)
+            {
+                if (_state.CheckUpdates) Update = await AppUpdate.FindAsync(AppInfo.Version, token) ?? Update;
+                await Task.Delay(TimeSpan.FromHours(8), token);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    /// <summary>Abre la descarga en el navegador del usuario; instalar lo decide él.</summary>
+    [RelayCommand]
+    private async Task DownloadUpdateAsync()
+    {
+        if (Update is not { } update || !Uri.TryCreate(update.Download, UriKind.Absolute, out var address)) return;
+        await Windows.System.Launcher.LaunchUriAsync(address);
+        Ui?.Notify(IsRunning ? "Se descarga en tu navegador. Instálala cuando el agente termine." : "Se descarga en tu navegador. Cierra Nexora y abre el instalador: conserva tus proyectos y ajustes.");
     }
 
     private void MigrateLegacyTasks()
@@ -450,6 +485,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _closing = true;   // el trabajo cortado se queda apuntado para retomarlo al abrir
         _lifetime.Cancel();
         _cts?.Cancel();
+        _saver?.Dispose();
         _servers.StopAll();
         StopWorkspaceWatch();
         _android.Dispose();

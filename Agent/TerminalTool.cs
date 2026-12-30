@@ -291,7 +291,9 @@ public sealed partial class TerminalTool : IToolExecutor
         var (notice, emptied) = await Task.Run(guard.Review, CancellationToken.None);
         return new ToolExecution(header + "\n" + ToolHelpers.Limit(text, 16_000) + (notice is null ? string.Empty : "\n" + notice),
             Summary: timedOut ? "Tiempo agotado" : emptied ? "Vació archivos: contenido restaurado" : $"Salida {process.ExitCode}",
-            Failed: timedOut || emptied || process.ExitCode != 0);
+            Failed: timedOut || emptied || process.ExitCode != 0,
+            // Cambiar archivos con un comando también obliga a comprobar el resultado.
+            Changed: guard.Touched.Count > 0, Touched: guard.Touched);
     }
 
     internal static string? FindOnPath(string fileName) =>

@@ -8,6 +8,8 @@ namespace NexoraAI.Services;
 public sealed class ChatCompletionClient(HttpClient? httpClient = null)
 {
     private readonly HttpClient _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
+    /// <summary>Modelos locales cuya plantilla no admite elegir cuánto razona.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _fixedReasoning = new();
 
     public async Task<string> CompleteAsync(AppState settings, IReadOnlyList<ConversationMessage> history, CancellationToken cancellationToken, Action<string>? onDelta = null)
     {
@@ -163,12 +165,23 @@ public sealed class ChatCompletionClient(HttpClient? httpClient = null)
         // No admite a la vez reasoning_effort, que tampoco se le envía.
         if (provider.Id == "gemini" && onReasoning is not null)
             payload["extra_body"] = new { google = new { thinking_config = new { include_thoughts = true } } };
+        // Modelos locales: «bajo» pide razonar menos. Los demás niveles dejan el normal del modelo, porque cada plantilla acepta
+        // nombres distintos y rechaza la petición si no los conoce.
+        var endpoint = settings.BaseUrl + "|" + settings.Model;
+        var brief = provider.IsLocal && settings.Reasoning == "low" && !_fixedReasoning.ContainsKey(endpoint);
+        if (brief) payload["chat_template_kwargs"] = new { reasoning_effort = "low" };
         request.Content = JsonContent.Create(payload);
 
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (brief && System.Text.RegularExpressions.Regex.IsMatch(errorBody, "reasoning|thinking|template", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            {
+                // Esta plantilla no admite el nivel: se repite sin él y no se vuelve a enviar.
+                _fixedReasoning[endpoint] = true;
+                return await CompleteTurnAsync(settings, history, availableTools, cancellationToken, onDelta, taskContext, onReasoning, requireToolCall, onlyWorkspaceWriteTool, onlyToolName);
+            }
             var details = SummarizeErrorBody(response.Content.Headers.ContentType?.MediaType, errorBody);
             throw new HttpRequestException($"El proveedor respondió {(int)response.StatusCode} ({response.ReasonPhrase}). {details}", null, response.StatusCode);
         }
@@ -277,8 +290,15 @@ public sealed class ChatCompletionClient(HttpClient? httpClient = null)
         }
         var calls = new Dictionary<int, StreamedToolCall>();
         var errorEvent = false;
-        while (await reader.ReadLineAsync(cancellationToken) is { } line)
+        string? finish = null;
+        var done = false;
+        while (true)
         {
+            string? line;
+            try { line = await reader.ReadLineAsync(cancellationToken); }
+            // Se cortó con texto ya recibido: se conserva y el motor pide continuar, en lugar de perder el trabajo.
+            catch (Exception error) when (error is IOException or HttpRequestException && text.Length > 0) { calls.Clear(); break; }
+            if (line is null) break;
             cancellationToken.ThrowIfCancellationRequested();
             if (line.Length == 0) { errorEvent = false; continue; }
             if (line.StartsWith("event:", StringComparison.Ordinal))
@@ -288,7 +308,7 @@ public sealed class ChatCompletionClient(HttpClient? httpClient = null)
             }
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
             var data = line[5..].Trim();
-            if (data == "[DONE]" && !errorEvent) break;
+            if (data == "[DONE]" && !errorEvent) { done = true; break; }
             try
             {
                 using var chunk = JsonDocument.Parse(data);
@@ -304,6 +324,7 @@ public sealed class ChatCompletionClient(HttpClient? httpClient = null)
                 }
                 if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("choices", out var choices)
                     || choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0) continue;
+                finish = FinishReason(choices[0]) ?? finish;
                 if (!choices[0].TryGetProperty("delta", out var delta) || delta.ValueKind != JsonValueKind.Object) continue;
                 foreach (var key in new[] { "reasoning_content", "reasoning" })
                 {
@@ -345,7 +366,25 @@ public sealed class ChatCompletionClient(HttpClient? httpClient = null)
         var tail = think.Flush();
         if (tail.Length > 0) { text.Append(tail); onDelta(tail); }
         var parsedCalls = calls.OrderBy(pair => pair.Key).Select(pair => pair.Value.ToToolCall()).ToList();
-        return new ChatTurnResult(text.ToString(), parsedCalls);
+        var cut = IsLengthLimit(finish) ? "length" : finish is null && !done ? "closed" : null;
+        // Una llamada cuyos argumentos no llegaron no es una llamada sin argumentos: se marca incompleta para que no se ejecute.
+        if (cut is not null)
+            foreach (var call in parsedCalls.Where(call => string.IsNullOrWhiteSpace(call.Function.Arguments))) call.Function.Arguments = "{";
+        // Sin nada aprovechable se trata como un corte de conexión, que el motor reintenta.
+        if (cut == "closed" && text.Length == 0 && (parsedCalls.Count == 0 || parsedCalls.Any(call => !IsCompleteJson(call.Function.Arguments))))
+            throw new IOException("El servidor cerró la conexión antes de terminar la respuesta.");
+        return new ChatTurnResult(text.ToString(), parsedCalls, cut);
+    }
+
+    private static string? FinishReason(JsonElement choice) =>
+        choice.TryGetProperty("finish_reason", out var reason) && reason.ValueKind == JsonValueKind.String ? reason.GetString() : null;
+
+    private static bool IsLengthLimit(string? finish) => finish?.ToLowerInvariant() is "length" or "max_tokens";
+
+    private static bool IsCompleteJson(string text)
+    {
+        try { using var _ = JsonDocument.Parse(text); return true; }
+        catch (JsonException) { return false; }
     }
 
     private async Task<ChatTurnResult> ReadCompleteAsync(HttpResponseMessage response, CancellationToken cancellationToken)
@@ -377,7 +416,7 @@ public sealed class ChatCompletionClient(HttpClient? httpClient = null)
                 });
             }
         }
-        return new ChatTurnResult(content, calls);
+        return new ChatTurnResult(content, calls, IsLengthLimit(FinishReason(json.RootElement.GetProperty("choices")[0])) ? "length" : null);
     }
 
     private static bool TryGetProviderError(JsonElement root, out string error)

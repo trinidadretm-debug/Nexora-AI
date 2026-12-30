@@ -193,9 +193,9 @@ public sealed partial class MainViewModel
     }
 
     /// <summary>Guarda el hilo (llamado también desde el hilo del motor) y actualiza su nodo en el árbol.</summary>
-    private void PersistThread(string projectId, TaskConversation thread)
+    private long PersistThread(string projectId, TaskConversation thread)
     {
-        _db.SaveThread(projectId, thread);
+        var size = _db.SaveThread(projectId, thread);
         Post(() =>
         {
             var project = Projects.FirstOrDefault(p => p.Id == projectId);
@@ -223,6 +223,7 @@ public sealed partial class MainViewModel
                 if (index > 0) project.Threads.Move(index, 0);
             }
         });
+        return size;
     }
 
     private void RebuildTimeline(TaskConversation conversation)

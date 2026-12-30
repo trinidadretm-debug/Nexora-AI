@@ -5,6 +5,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.UI.Xaml;
 using NexoraAI.Agent;
+using NexoraAI.Data;
 using NexoraAI.Services;
 
 namespace NexoraAI.ViewModels;
@@ -23,6 +24,7 @@ public sealed partial class MainViewModel
     private ThinkStep? _think;
     private int _turnChars;
     private bool _usageSeen;
+    private ThreadSaver? _saver;
 
     [ObservableProperty] private bool _isRunning;
     [ObservableProperty] private string _elapsedText = "00:00";
@@ -203,11 +205,12 @@ public sealed partial class MainViewModel
         PersistThread(projectId, thread);
         ActivityText = "Preparando contexto…";
         StartPump();
+        var saver = _saver = new ThreadSaver(value => PersistThread(projectId, value));
 
         try
         {
             await Task.Run(() => _engine.ExecuteAsync(run, thread, settings, resumeAttempt > 0, ConfirmAsync,
-                () => { PersistThread(projectId, thread); return Task.CompletedTask; },
+                () => { saver.Save(thread); return Task.CompletedTask; },
                 update => Enqueue(update), cts.Token, TakeSteering));
             DrainPump();
             Phase = AgentPhase.Idle;
@@ -251,6 +254,8 @@ public sealed partial class MainViewModel
             IsRunning = false;
             ClearRunning();
             ActivityText = string.Empty;
+            saver.Dispose();
+            if (_saver == saver) _saver = null;
             SetThreadRunning(thread.Id, false);
             PersistThread(projectId, thread);
             // El motor termina sin excepción al cancelarlo: hay que mirar la cancelación, o Detener lanzaría el siguiente mensaje en cola.
@@ -262,6 +267,9 @@ public sealed partial class MainViewModel
             // Los «Enviar ahora» que el motor no llegó a recoger vuelven a la cola.
             while (_steer.TryDequeue(out var leftover)) leftover.Item.IsDelivering = false;
             var stopped = _stoppedByUser || cancelled || _closing || Phase == AgentPhase.Error;
+            // Con mensajes en cola el trabajo sigue: se avisa al acabar el último.
+            if (!_stoppedByUser && !cancelled && !_closing && (Phase == AgentPhase.Error || Queue.Count == 0))
+                NotifyAway(Phase == AgentPhase.Error ? "El trabajo se interrumpió" : run.Status is "paused" or "repeated" or "failed" ? "El trabajo está en pausa" : "Trabajo terminado", thread.Title);
             _stoppedByUser = false;
             // Siguiente prompt en cola: se envía solo si la ejecución terminó sin que el usuario la detuviera.
             if (!stopped && Queue.FirstOrDefault() is { } next) _dispatcher.TryEnqueue(() => _ = DeliverNowAsync(next));
@@ -317,6 +325,11 @@ public sealed partial class MainViewModel
         await RefreshGitAsync();
     }
 
+    private void NotifyAway(string title, string text)
+    {
+        if (_state.NotifyWhenAway) Ui?.NotifyAway(title, text);
+    }
+
     private async Task ResetErrorPhaseAsync()
     {
         await Task.Delay(6000);
@@ -365,6 +378,7 @@ public sealed partial class MainViewModel
             if (_block is null || _cts is null || _cts.IsCancellationRequested) { bridge.TrySetResult(false); return; }
             _block.Steps.Add(step);
             _pendingApprovals.Add(step);
+            NotifyAway("Nexora necesita tu permiso", step.Title);
             Phase = AgentPhase.Waiting;
             ActivityText = guardrail ? "Guardrail: comando crítico pausado, esperando tu autorización" : "Esperando tu autorización";
             step.Completion.Task.ContinueWith(task =>
@@ -386,6 +400,7 @@ public sealed partial class MainViewModel
             var step = new QuestionStep(question, options);
             _block.Steps.Add(step);
             _pendingQuestions.Add(step);
+            NotifyAway("Nexora tiene una pregunta", question);
             Phase = AgentPhase.Waiting;
             ActivityText = "El agente espera tu respuesta";
             // El límite de tiempo de la ejecución también cierra la pregunta.

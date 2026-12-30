@@ -31,6 +31,7 @@ public sealed class AppDatabase
             CREATE TABLE IF NOT EXISTS plan_items (id TEXT PRIMARY KEY, project TEXT NOT NULL, text TEXT NOT NULL, done INTEGER NOT NULL, ord INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS plan_project ON plan_items(project);
             """);
+        RunJournal.Compact(connection);
     }
 
     private SqliteConnection Open()
@@ -82,8 +83,11 @@ public sealed class AppDatabase
         return record;
     }
 
-    public void RemoveProject(string id) => Locked(connection => Execute(connection,
-        "DELETE FROM threads WHERE project=$id; DELETE FROM plan_items WHERE project=$id; DELETE FROM projects WHERE id=$id;", ("$id", id)));
+    public void RemoveProject(string id) => Locked(connection =>
+    {
+        Execute(connection, "DELETE FROM threads WHERE project=$id; DELETE FROM plan_items WHERE project=$id; DELETE FROM projects WHERE id=$id;", ("$id", id));
+        RunJournal.Compact(connection);
+    });
 
     // ---------- Hilos ----------
 
@@ -107,7 +111,8 @@ public sealed class AppDatabase
         return command.ExecuteScalar() is string json ? JsonSerializer.Deserialize<TaskConversation>(json, JsonOptions) : null;
     });
 
-    public void SaveThread(string projectId, TaskConversation thread)
+    /// <summary>Guarda la conversación entera y devuelve su tamaño aproximado.</summary>
+    public long SaveThread(string projectId, TaskConversation thread)
     {
         string json;
         lock (thread.Messages) json = JsonSerializer.Serialize(thread, JsonOptions);
@@ -115,9 +120,14 @@ public sealed class AppDatabase
             INSERT INTO threads (id, project, title, updated, data) VALUES ($id, $p, $title, $updated, $data)
             ON CONFLICT(id) DO UPDATE SET title=$title, updated=$updated, data=$data, project=$p
             """, ("$id", thread.Id), ("$p", projectId), ("$title", thread.Title), ("$updated", thread.UpdatedAt.ToString("O")), ("$data", json)));
+        return json.Length;
     }
 
-    public void DeleteThread(string id) => Locked(connection => Execute(connection, "DELETE FROM threads WHERE id=$id", ("$id", id)));
+    public void DeleteThread(string id) => Locked(connection =>
+    {
+        Execute(connection, "DELETE FROM threads WHERE id=$id", ("$id", id));
+        RunJournal.Compact(connection);
+    });
 
     // ---------- Plan ----------
 

@@ -33,13 +33,20 @@ internal static class AuditRegressions
             "Get-ChildItem . -Recurse | Remove-Item -Force", "git push origin --delete main", "git push origin :main", "git restore .",
             "git checkout .", "git checkout -- src/app.js", "git -C web reset --hard", "git clean --force", "git stash clear", "shutdown -s -t 0", "shutdown /f /r",
             "mysql -u root -e \"DROP DATABASE IF EXISTS tienda\"", "powershell -enc AAAA ", "robocopy a b /MIR",
-            "rm -rf dist", "npx --yes skills add autor/repo@x --agent universal --copy -y", "npx skills@latest update -y", "cd web; skills a autor/repo", "npx.cmd skills use autor/repo@x", "git push --force", "git reset --hard HEAD~1", "Remove-Item x -Recurse"
+            "rm -rf dist", "npx --yes skills add autor/repo@x --agent universal --copy -y", "npx skills@latest update -y", "cd web; skills a autor/repo", "npx.cmd skills use autor/repo@x", "git push --force", "git reset --hard HEAD~1", "Remove-Item x -Recurse",
+            "Remove-Item *", @"Remove-Item .\src\* -Force", "del /f *.html", "del *.*", "cd web; rm *.css", "cmd /c \"del *.html\"", "{\"command\":\"del *.*\"}", "del *.log *.html",
+            "Get-ChildItem *.html | Remove-Item", "gci *.js | % { Remove-Item $_ }", "python -c \"import shutil; shutil.rmtree('src')\"", "node -e \"fs.rmSync('src',{recursive:true})\"",
+            "python -c \"import glob,os; [os.remove(f) for f in glob.glob('*.html')]\"", "npx rimraf src", "npx -y rimraf src", "mysql -e \"DELETE FROM usuarios\"", "mysql -e \"DELETE FROM usuarios;\"",
+            "gh repo delete x --yes", "gh release delete v1", "gh api -X DELETE repos/a/b", "winget uninstall X", "msiexec /x {A}", "schtasks /create /tn a /tr b", "netsh advfirewall set allprofiles state off",
+            "Set-MpPreference -DisableRealtimeMonitoring $true", "Stop-Service MySQL80", "sc.exe delete x", "net user ana 1234 /add", "docker system prune -f", "docker compose down -v"
         ];
         string[] safe =
         [
             "git status", "git restore --staged app.css", "git checkout -b nueva", "git checkout main", "git push origin main", "git stash",
             "git switch main", "git add -A", "npm run build", "npx --yes skills find react performance", "npx skills check", "git add skills", "cd skills; npm install", "Get-ChildItem -Recurse", "Get-ChildItem -Recurse | Select-Object Name", "shutdown /a", "curl http://localhost:8000",
-            "mysql -u root -e \"CREATE DATABASE tienda\"", "Remove-Item a.txt", "powershell -ExecutionPolicy Bypass -File a.ps1", "robocopy a b /E"
+            "mysql -u root -e \"CREATE DATABASE tienda\"", "Remove-Item a.txt", "del captura.png", "rm a.txt", "del *.tmp", @"Remove-Item logs\*.log -Force", "mysql -e \"DELETE FROM usuarios WHERE id=3\"", "mysql -e \"SELECT * FROM usuarios\"",
+            "{\"text\":\"Captura del menú * en móvil\"}", "{\"text\":\"los datos * del cliente\"}", "docker compose down", "docker ps", "gh repo view", "gh release list", "winget install X", "winget list", "netsh advfirewall show allprofiles",
+            "schtasks /query", "Get-Service", "sc query", "net user", "npm rm lodash", "python -c \"import os; print(os.listdir('.'))\"", "node -e \"const m = new Map(); m.delete('a')\"", "powershell -ExecutionPolicy Bypass -File a.ps1", "robocopy a b /E"
         ];
         var missed = dangerous.Where(command => Guardrails.Check(command) is null).ToList();
         var noisy = safe.Where(command => Guardrails.Check(command) is not null).ToList();

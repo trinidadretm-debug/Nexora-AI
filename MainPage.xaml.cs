@@ -176,6 +176,11 @@ public sealed partial class MainPage : Page, IUiServices
         }
     }
 
+    public void NotifyAway(string title, string message)
+    {
+        if (App.MainAppWindow is { } window) Views.DesktopNotice.Show(WindowNative.GetWindowHandle(window), title, message);
+    }
+
     private ContentDialog CreateDialog(string title, object content) => new()
     {
         Title = title,
@@ -371,6 +376,11 @@ public sealed partial class MainPage : Page, IUiServices
         var themePicker = new ComboBox { Header = "Tema", ItemsSource = NexoraAI.Themes.ThemePalette.All, SelectedItem = ViewModel.ThemeName, MinWidth = 220 };
         appearancePanel.Children.Add(themePicker);
         appearancePanel.Children.Add(mica.Panel);
+        appearancePanel.Children.Add(Header("AVISOS"));
+        var away = Toggle("Avisarme cuando no esté mirando", "Muestra un aviso de Windows cuando el agente termina o necesita tu permiso y Nexora no está a la vista.", s.NotifyWhenAway);
+        var updates = Toggle("Buscar versiones nuevas", "Consulta en GitHub si hay una versión más nueva de Nexora y muestra un botón para descargarla. No instala nada por su cuenta.", s.CheckUpdates);
+        appearancePanel.Children.Add(away.Panel);
+        appearancePanel.Children.Add(updates.Panel);
 
         // ---------- Narrador (lectura en voz alta) ----------
         appearancePanel.Children.Add(Header("NARRADOR"));
@@ -665,6 +675,9 @@ public sealed partial class MainPage : Page, IUiServices
         s.SubagentsEnabled = subagents.Switch.IsOn;
         s.WebEnabled = web.Switch.IsOn;
         s.MicaEnabled = mica.Switch.IsOn;
+        s.NotifyWhenAway = away.Switch.IsOn;
+        s.CheckUpdates = updates.Switch.IsOn;
+        if (!s.CheckUpdates) ViewModel.Update = null;
         if (googleKeyBox.Password.Trim() != Services.GoogleCloudSpeech.ReadKey()) Services.GoogleCloudSpeech.SaveKey(googleKeyBox.Password);
         if (azureKeyBox.Password.Trim() != Services.AzureSpeech.ReadKey()) Services.AzureSpeech.SaveKey(azureKeyBox.Password);
         ViewModel.SetVoice(ChosenEngine(), ChosenGeminiVoice(), ChosenGoogleVoice(), ChosenAzureVoice(), azureRegionBox.Text.Trim(), ChosenWindowsVoice(), ChosenLocalVoice().Name);

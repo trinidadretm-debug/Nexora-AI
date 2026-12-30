@@ -34,6 +34,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
         if (settings.SubagentDepth > 0) rounds = settings.PermissionMode == "safe" ? 25 : Math.Min(rounds, 60);
         var nudges = 0;
         var emptyNudges = 0;
+        var cutNudges = 0;
         var malformedToolNudges = 0;
         var repetition = new RepeatedAction();
         var failures = new FailureStreak();
@@ -231,6 +232,25 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                     }, display: false);
                     continue;
                 }
+                if (turn.Cut is null || reply.ToolCalls is not null) cutNudges = 0;
+                else
+                {
+                    // Una respuesta a medias no es la respuesta final: sin esto el trabajo se daba por terminado.
+                    journal.Record(run, "cut_reply", "La respuesta del modelo llegó incompleta", turn.Cut == "length" ? "límite de tokens" : "conexión cerrada");
+                    if (cutNudges++ < 3 && round + 1 < rounds)
+                    {
+                        update(new RunUpdate("retry", "La respuesta llegó incompleta; pido al modelo que continúe…"));
+                        await SaveAsync(new ConversationMessage
+                        {
+                            Role = "user", Content = "Tu mensaje anterior se cortó antes de terminar" + (turn.Cut == "length" ? " porque alcanzó el límite de longitud" : " porque se cerró la conexión")
+                                + ". Si ibas a usar una herramienta, úsala ahora. Si era tu respuesta al usuario, escríbela entera" + (turn.Cut == "length" ? ", más breve" : string.Empty) + ". No des por hecho nada que no hayas hecho."
+                        }, display: false);
+                        continue;
+                    }
+                    await SaveAsync(new ConversationMessage { Role = "assistant", Content = "La respuesta del modelo se cortó varias veces y ha quedado incompleta. El trabajo está en pausa: escribe «continúa» para seguir." });
+                    End("paused");
+                    return;
+                }
                 if (reply.ToolCalls is null)
                 {
                     // El usuario entregó instrucciones nuevas mientras el modelo respondía: se atienden antes de terminar.
@@ -425,7 +445,8 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
 
                     if (IsWork(call, result))
                     {
-                        if (result.Changed) NoteChange(result.ChangedPath);
+                        if (result.Touched is { Count: > 0 } touched) foreach (var path in touched) NoteChange(path);
+                        else if (result.Changed) NoteChange(result.ChangedPath);
                         else workSinceList = true;
                         worked = true;
                         seenReads.Clear();
@@ -434,7 +455,7 @@ internal sealed partial class AgentEngine(ChatCompletionClient chat, AgentToolSe
                     else if (IsReadOnlyTool(name) && name != "todo_write" && !seenReads.Add(CallKey(call))) rereads++;
                     if (name != "server_start" && IsSuccessfulVerification(name, result)) verifiedSinceList = true;
                     if (name == "panel_browser" && !result.Failed && call.Function.Arguments.Contains("\"check\"", StringComparison.Ordinal)) pageCheckDue = false;
-                    if (result.Changed && settings.SubagentDepth == 0 && enabled.Contains("panel_browser") && enabled.Contains("server_start") && IsWebPage(result.ChangedPath, settings.WorkspacePath)) pageCheckDue = true;
+                    if (result.Changed && settings.SubagentDepth == 0 && enabled.Contains("panel_browser") && enabled.Contains("server_start") && (result.Touched ?? [result.ChangedPath ?? string.Empty]).Any(path => IsWebPage(path, settings.WorkspacePath))) pageCheckDue = true;
                     if (result.Changed)
                     {
                         changedFiles = true;

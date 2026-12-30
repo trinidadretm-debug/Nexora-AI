@@ -6,7 +6,8 @@ using NexoraAI.ComputerUse;
 namespace NexoraAI.Services;
 
 public sealed record ToolExecution(string Text, bool Changed = false, CheckResult? Check = null, string? Summary = null,
-    string? ChangedPath = null, string? ChangedHash = null, bool Failed = false, IReadOnlyList<string>? Images = null)
+    string? ChangedPath = null, string? ChangedHash = null, bool Failed = false, IReadOnlyList<string>? Images = null,
+    IReadOnlyList<string>? Touched = null)
 {
     public static implicit operator ToolExecution(string text) => new(text);
 

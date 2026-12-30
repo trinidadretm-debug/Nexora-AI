@@ -544,6 +544,87 @@ internal static class AgentToolChecks
         await new AgentEngine(new ChatCompletionClient(new HttpClient(flaky)), jumpTools, journal).ExecuteAsync(droppedRun, dropped, state, false,
             (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
         require(droppedRun.Status == "answered" && flaky.Calls == 2 && dropped.Messages[^1].Content == "Listo.", "si se corta la conexión con el modelo se reintenta");
+        // ---------- Motor: una respuesta a medias no es la respuesta final
+        static string Piece(string text) => "data: " + JsonSerializer.Serialize(new { choices = new[] { new { delta = new { content = text } } } }) + "\n\n";
+        static string Finish(string reason) => "data: " + JsonSerializer.Serialize(new { choices = new[] { new { delta = new { }, finish_reason = reason } } }) + "\n\ndata: [DONE]\n\n";
+        static string HalfCall(string? arguments, string end) => "data: " + JsonSerializer.Serialize(new { choices = new[] { new { delta = new { tool_calls = new[] { new { index = 0, id = "c1", function = new { name = "todo_write", arguments } } } } } } }) + "\n\n" + end;
+        async Task<(AgentRun Run, TaskConversation Thread, int Calls)> Streaming(params (string Body, bool Broken)[] replies)
+        {
+            var thread = new TaskConversation { WorkspacePath = project, Messages = [new() { Content = "Explica la web" }] };
+            var streamRun = new AgentRun(thread.Id, "Explica la web", RunProfile.From(state));
+            var server = new StreamModel(replies);
+            await new AgentEngine(new ChatCompletionClient(new HttpClient(server)), jumpTools, journal).ExecuteAsync(streamRun, thread, state, false,
+                (_, _) => Task.FromResult(true), () => Task.CompletedTask, _ => { }, CancellationToken.None);
+            return (streamRun, thread, server.Calls);
+        }
+        var whole = (Piece("Respuesta entera.") + Finish("stop"), false);
+        foreach (var (what, first) in new[] { ("se corta la conexión", (Piece("La web tiene"), true)), ("el servidor cierra sin terminar", (Piece("La web tiene"), false)), ("se alcanza el límite de tokens", (Piece("La web tiene") + Finish("length"), false)) })
+        {
+            var cutTurn = await Streaming(first, whole);
+            require(cutTurn.Run.Status == "answered" && cutTurn.Calls == 2 && cutTurn.Thread.Messages[^1].Content == "Respuesta entera." && cutTurn.Thread.Messages.Any(m => m.Content == "La web tiene")
+                && cutTurn.Thread.Messages.Count(m => m.IsInternal && m.Content.Contains("se cortó antes de terminar")) == 1, $"si {what} a mitad de la respuesta, el modelo la termina");
+        }
+        var alwaysCut = await Streaming((Piece("La web tiene") + Finish("length"), false));
+        require(alwaysCut.Run.Status == "paused" && alwaysCut.Calls == 4 && alwaysCut.Thread.Messages[^1].Content.Contains("incompleta"), "si siempre se corta, se pausa y se dice; no se da por terminado");
+        foreach (var unfinished in new[] { HalfCall("{\"items\":[{", ""), HalfCall("", "") })
+        {
+            var halfCall = await Streaming((unfinished, false), whole);
+            require(halfCall.Run.Status == "answered" && halfCall.Calls == 2 && !halfCall.Thread.Messages.Any(m => m.Role == "tool"), "una herramienta que llegó a medias no se ejecuta y se vuelve a pedir");
+        }
+        var plain = await Streaming(whole);
+        require(plain.Run.Status == "answered" && plain.Calls == 1, "una respuesta completa no se repite");
+        // ---------- Un comando que cambia archivos también obliga a comprobar
+        Put("consola/pagina.html", "<p>uno</p>");
+        var consoleTools = new AgentToolService(native.Desktop);
+        consoleTools.Extensions.Add(new TerminalTool());
+        async Task<ToolExecution> RunConsole(string command) => await consoleTools.ExecuteAsync(new() { Function = new() { Name = "terminal_run", Arguments = JsonSerializer.Serialize(new { command, shell = "cmd" }) } }, state, (_, _) => Task.FromResult(true), CancellationToken.None);
+        var touchedByConsole = await RunConsole("echo ^<p^>dos^</p^>> consola\\pagina.html");
+        var untouched = await RunConsole("dir consola");
+        require(touchedByConsole.Changed && touchedByConsole.Touched!.Single().Replace('\\', '/') == "consola/pagina.html" && !untouched.Changed, "un comando que modifica archivos cuenta como cambio; uno que solo mira, no");
+        // ---------- Conversaciones largas: menos escrituras y sin restos de lo borrado
+        var writes = 0;
+        var longTalk = new TaskConversation();
+        using (var saver = new NexoraAI.Data.ThreadSaver(_ => { writes++; return 5_000_000; }, waitMilliseconds: 300))
+        {
+            for (var i = 0; i < 20; i++) saver.Save(longTalk);
+            require(writes == 1, "en un hilo largo los guardados seguidos se agrupan");
+            await Task.Delay(700);
+            require(writes == 2, "los cambios agrupados se guardan solos a los pocos segundos");
+            saver.Save(longTalk); saver.Save(longTalk);
+        }
+        require(writes is 3 or 4, "al terminar no queda nada sin guardar");
+        writes = 0;
+        using (var saver = new NexoraAI.Data.ThreadSaver(_ => { writes++; return 1_000; })) for (var i = 0; i < 5; i++) saver.Save(longTalk);
+        require(writes == 5, "un hilo corto se guarda en cada mensaje");
+        var store = Path.Combine(dir, "base-compacta");
+        var database = new NexoraAI.Data.AppDatabase(store);
+        var survivor = new TaskConversation { Id = "queda", Messages = [new() { Content = "se conserva" }] };
+        database.SaveThread("p", survivor);
+        database.SaveThread("p", new TaskConversation { Id = "fuera", Messages = [.. Enumerable.Range(0, 800).Select(_ => new ConversationMessage { Content = "TEXTOBORRADO" + new string('x', 3_000) })] });
+        var bulky = new FileInfo(Path.Combine(store, "nexora.db")).Length;
+        database.DeleteThread("fuera");
+        var slim = Directory.GetFiles(store, "nexora.db*").Sum(file => new FileInfo(file).Length);
+        require(bulky > 1_000_000 && slim < 200_000 && !Directory.GetFiles(store, "nexora.db*").Any(file => System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(file)).Contains("TEXTOBORRADO")) && database.LoadThread("queda")!.Messages[0].Content == "se conserva",
+            "borrar una conversación libera el espacio, no deja restos y conserva las demás");
+        // ---------- Aviso de versión nueva
+        static string Release(string tag, string url) => JsonSerializer.Serialize(new { tag_name = tag, assets = new[] { new { browser_download_url = url } } });
+        const string setup = "https://github.com/trinidadretm-debug/Nexora-AI/releases/download/v1.10.0/NexoraAI-Setup-1.10.0-x64.exe";
+        require(AppUpdate.Parse(Release("v1.10.0", setup), "1.9.9") is { Version: "1.10.0", Download: setup } && AppUpdate.Parse(Release("v1.10.0", setup), "1.10.0") is null && AppUpdate.Parse(Release("v1.5.0", setup), "1.10.0") is null
+            && AppUpdate.Parse(Release("v2.0.0", "https://otro.test/NexoraAI-x64.exe"), "1.0.0")!.Download == "https://github.com/trinidadretm-debug/Nexora-AI/releases/tag/v2.0.0" && AppUpdate.Parse("{}", "1.0.0") is null, "avisa solo de versiones más nuevas y solo ofrece descargas de este repositorio");
+        // ---------- Razonamiento en modelos locales
+        async Task<List<string>> Asked(string level, bool rejects)
+        {
+            var picky = new PickyModel(rejects, Turn(new { content = "ok" }));
+            var client = new ChatCompletionClient(new HttpClient(picky));
+            var local = new AppState { ProviderId = "ollama", Model = "local", Reasoning = level };
+            for (var i = 0; i < 2; i++) require((await client.CompleteTurnAsync(local, [new() { Content = "hola" }], null, CancellationToken.None)).Content == "ok", "el modelo local responde con razonamiento " + level);
+            return picky.Bodies;
+        }
+        var lowEffort = await Asked("low", false);
+        var declined = await Asked("low", true);
+        var deepEffort = await Asked("deep", false);
+        require(lowEffort.Count == 2 && lowEffort.All(body => body.Contains("\"reasoning_effort\":\"low\"")) && !deepEffort.Any(body => body.Contains("reasoning_effort")), "«bajo» llega al modelo local; los demás niveles usan el suyo");
+        require(declined.Count == 3 && declined[0].Contains("reasoning_effort") && !declined[1].Contains("reasoning_effort") && !declined[2].Contains("reasoning_effort"), "si la plantilla no lo admite, se repite sin él y no se vuelve a enviar");
         // ---------- Reanudar solo tras cerrarse a mitad del trabajo
         var cut = new InterruptedRun { ThreadId = "h", Model = "auto", Messages = 10, Attempts = 2 };
         require(cut.NextAttempt(40) == 1 && cut.NextAttempt(12) == 3 && new InterruptedRun { Messages = 10, Attempts = 3 }.NextAttempt(12) > InterruptedRun.MaxAttempts,
@@ -735,6 +816,39 @@ internal static class AgentToolChecks
         public int Calls { get; private set; }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) => ++Calls <= cuts ? Task.FromException<HttpResponseMessage>(cut)
             : Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(reply, System.Text.Encoding.UTF8, "application/json") });
+    }
+
+    /// <summary>Servidor local que puede rechazar el nivel de razonamiento.</summary>
+    private sealed class PickyModel(bool rejects, string reply) : HttpMessageHandler
+    {
+        public List<string> Bodies { get; } = [];
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Bodies.Add(await request.Content!.ReadAsStringAsync(token));
+            return rejects && Bodies[^1].Contains("reasoning_effort")
+                ? new HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError) { Content = new StringContent("""{"error":{"message":"Unexpected reasoning effort low"}}""") }
+                : new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(reply, System.Text.Encoding.UTF8, "application/json") };
+        }
+    }
+
+    /// <summary>Modelo que responde por partes; «Broken» corta la conexión tras lo enviado. La última respuesta se repite.</summary>
+    private sealed class StreamModel((string Body, bool Broken)[] replies) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var (body, broken) = replies[Math.Min(Calls++, replies.Length - 1)];
+            var bytes = System.Text.Encoding.UTF8.GetBytes(body);
+            var content = new StreamContent(broken ? new CutStream(bytes) : new MemoryStream(bytes));
+            content.Headers.ContentType = new("text/event-stream");
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = content });
+        }
+
+        private sealed class CutStream(byte[] bytes) : MemoryStream(bytes)
+        {
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) =>
+                await base.ReadAsync(buffer, token) is var read and > 0 ? read : throw new IOException("cortada");
+        }
     }
 
     private sealed class FakePage : IPageBrowser

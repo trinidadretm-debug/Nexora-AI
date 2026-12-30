@@ -543,13 +543,25 @@
             </Border>
 
             <Grid Grid.Row="4" Padding="10,0,10,10" ColumnSpacing="6">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
+                <Button x:Name="UpdateButton" Grid.ColumnSpan="3" Style="{StaticResource FlatButton}" HorizontalAlignment="Stretch" Margin="0,0,0,6" BorderBrush="{StaticResource SolCyan}"
+                        Visibility="{x:Bind views:Ui.Visible(ViewModel.HasUpdate), Mode=OneWay}" Command="{x:Bind ViewModel.DownloadUpdateCommand}" AutomationProperties.Name="Descargar la versión nueva"
+                        ToolTipService.ToolTip="Hay una versión nueva de Nexora. Se descarga en tu navegador.">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE896;" FontSize="13" Foreground="{StaticResource SolCyan}" />
+                        <TextBlock Text="{x:Bind ViewModel.UpdateText, Mode=OneWay}" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
                 <!-- Más acciones: exportar / importar la configuración directamente -->
-                <Button Grid.Column="2" Style="{StaticResource FlatButton}" Width="38" Padding="0" ToolTipService.ToolTip="Más: habilidades, exportar o importar la configuración" AutomationProperties.Name="Más acciones">
+                <Button Grid.Row="1" Grid.Column="2" Style="{StaticResource FlatButton}" Width="38" Padding="0" ToolTipService.ToolTip="Más: habilidades, exportar o importar la configuración" AutomationProperties.Name="Más acciones">
                     <FontIcon Glyph="&#xE712;" FontSize="14" />
                     <Button.Flyout>
                         <MenuFlyout Placement="TopEdgeAlignedRight">
@@ -570,14 +582,14 @@
                         </MenuFlyout>
                     </Button.Flyout>
                 </Button>
-                <Button Style="{StaticResource FlatButton}" HorizontalAlignment="Stretch" Command="{x:Bind ViewModel.OpenCapabilitiesCommand}" CommandParameter="0"
+                <Button Grid.Row="1" Style="{StaticResource FlatButton}" HorizontalAlignment="Stretch" Command="{x:Bind ViewModel.OpenCapabilitiesCommand}" CommandParameter="0"
                         ToolTipService.ToolTip="Proveedores y API, capacidades del agente, MCP, Guardrails y apariencia">
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <FontIcon Glyph="&#xE713;" FontSize="13" />
                         <TextBlock Text="Configuración" VerticalAlignment="Center" />
                     </StackPanel>
                 </Button>
-                <Button Grid.Column="1" Style="{StaticResource FlatButton}" Width="38" Padding="0" ToolTipService.ToolTip="{x:Bind views:Ui.ThemeTip(ViewModel.ThemeName), Mode=OneWay}"
+                <Button Grid.Row="1" Grid.Column="1" Style="{StaticResource FlatButton}" Width="38" Padding="0" ToolTipService.ToolTip="{x:Bind views:Ui.ThemeTip(ViewModel.ThemeName), Mode=OneWay}"
                         Command="{x:Bind ViewModel.ToggleThemeCommand}" AutomationProperties.Name="Cambiar tema">
                     <FontIcon Glyph="{x:Bind views:Ui.ThemeGlyph(ViewModel.ThemeName), Mode=OneWay}" FontSize="15" />
                 </Button>
@@ -804,7 +816,7 @@
                         <Grid Grid.Column="1" ColumnSpacing="0">
                             <views:BrainIcon Width="14" Height="14" Margin="10,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" Stroke="{StaticResource SolViolet}" Spark="{StaticResource SolCyan}" IsHitTestVisible="False" Canvas.ZIndex="1" />
                             <ComboBox Style="{StaticResource CompactCombo}" Padding="30,3,0,4" MinWidth="168" ItemsSource="{x:Bind ViewModel.ReasoningOptions}"
-                                      SelectedIndex="{x:Bind ViewModel.ReasoningIndex, Mode=TwoWay}" ToolTipService.ToolTip="Profundidad de razonamiento" />
+                                      SelectedIndex="{x:Bind ViewModel.ReasoningIndex, Mode=TwoWay}" ToolTipService.ToolTip="Profundidad de razonamiento. Con un modelo local, «bajo» pide razonar menos y suele responder antes; los demás usan el nivel normal del modelo." />
                         </Grid>
                         <ComboBox Grid.Column="2" Style="{StaticResource CompactCombo}" HorizontalAlignment="Stretch" ItemsSource="{x:Bind ViewModel.AutonomyOptions}"
                                   SelectedIndex="{x:Bind ViewModel.AutonomyIndex, Mode=TwoWay}" ToolTipService.ToolTip="Nivel de autonomía del agente" />

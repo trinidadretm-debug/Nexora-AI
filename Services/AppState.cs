@@ -54,6 +54,10 @@ public sealed class AppState
     public bool DesktopAutoApprove { get; set; }
     public string TerminalShell { get; set; } = "pwsh";
     public bool MicaEnabled { get; set; }
+    /// <summary>Aviso de Windows al terminar o al necesitar una respuesta, si Nexora no está a la vista.</summary>
+    public bool NotifyWhenAway { get; set; } = true;
+    /// <summary>Consultar en GitHub si hay una versión más nueva.</summary>
+    public bool CheckUpdates { get; set; } = true;
     public bool SidebarVisible { get; set; } = true;
     public bool AutoCompact { get; set; } = true;
     /// <summary>El agente puede delegar tareas a subagentes con otro proveedor o modelo (herramienta subagent_run).</summary>
@@ -160,7 +164,8 @@ public sealed class ChatToolFunction
     [JsonPropertyName("arguments")] public string Arguments { get; set; } = "{}";
 }
 
-public sealed record ChatTurnResult(string Content, IReadOnlyList<ChatToolCall> ToolCalls);
+/// <param name="Cut">Por qué quedó a medias la respuesta («length»: límite de tokens; «closed»: se cerró la conexión); null si terminó bien.</param>
+public sealed record ChatTurnResult(string Content, IReadOnlyList<ChatToolCall> ToolCalls, string? Cut = null);
 
 public static class AppStateStore
 {
