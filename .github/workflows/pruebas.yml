@@ -1,9 +1,9 @@
 name: Pruebas
 
+# Solo a mano (Actions > Pruebas > Run workflow) mientras GitHub tenga bloqueada la cuenta.
+# Para que se pasen solas en cada subida, añadir: push: { branches: [main] } y pull_request:
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
